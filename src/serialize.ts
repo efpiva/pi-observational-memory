@@ -1,4 +1,4 @@
-import type { Message, TextContent, ToolResultMessage } from "@earendil-works/pi-ai";
+import type { Message, ToolResultMessage } from "@earendil-works/pi-ai";
 import { estimateStringTokens } from "./tokens.js";
 
 function pad(n: number): string {
@@ -59,38 +59,117 @@ function textAndPlaceholders(
 	return parts.join("\n");
 }
 
-function textOnly(content: unknown): string {
-	if (content == null) return "";
+const IMAGE_CONTENT_PLACEHOLDER = "[image content not supplied to text observer]";
+
+function hasOwnStringImageData(block: object): boolean {
+	const descriptor = Object.getOwnPropertyDescriptor(block, "data");
+	return descriptor !== undefined && "value" in descriptor && typeof descriptor.value === "string";
+}
+
+function strictTextAndKnownImages(content: unknown): string | undefined {
 	if (typeof content === "string") return content;
-	if (!Array.isArray(content)) return "";
-	return content
-		.filter((b): b is TextContent => b?.type === "text" && typeof b.text === "string")
-		.map((b) => b.text)
-		.join("\n");
+	if (!Array.isArray(content)) return undefined;
+	const parts: string[] = [];
+	for (const block of content) {
+		if (!block || typeof block !== "object") return undefined;
+		if (block.type === "text" && typeof block.text === "string") {
+			parts.push(block.text);
+			continue;
+		}
+		if (
+			block.type === "image"
+			&& typeof block.mimeType === "string"
+			&& block.mimeType.length > 0
+			&& hasOwnStringImageData(block)
+		) {
+			// Deliberately do not read image data. The text observer gets only this
+			// fixed marker and must not claim visual interpretation.
+			parts.push(IMAGE_CONTENT_PLACEHOLDER);
+			continue;
+		}
+		return undefined;
+	}
+	return parts.join("\n");
+}
+
+function isSupportedAssistantContent(content: unknown): boolean {
+	if (!Array.isArray(content)) return false;
+	return content.every((block) => {
+		if (!block || typeof block !== "object") return false;
+		if (block.type === "text") return typeof block.text === "string";
+		if (block.type === "thinking") return block.redacted === true || typeof block.thinking === "string";
+		if (block.type === "toolCall") return typeof block.name === "string" && !!block.name;
+		return false;
+	});
+}
+
+
+type BashExecutionMessage = {
+	role: "bashExecution";
+	command: string;
+	output: string;
+	exitCode?: number;
+	cancelled: boolean;
+	truncated: boolean;
+	fullOutputPath?: string;
+	excludeFromContext?: boolean;
+	timestamp?: number;
+};
+
+type SerializableMessage = Message | BashExecutionMessage;
+
+function renderBashExecution(msg: BashExecutionMessage, time: string): string | null {
+	if (typeof msg.command !== "string" || typeof msg.output !== "string") return null;
+	if (msg.excludeFromContext === true) return `[Bash execution intentionally excluded from context @ ${time}]`;
+	const metadata = [
+		`Exit code: ${typeof msg.exitCode === "number" ? msg.exitCode : "unknown"}`,
+		`Cancelled: ${msg.cancelled ? "yes" : "no"}`,
+		`Output truncated: ${msg.truncated ? "yes" : "no"}`,
+	];
+	if (msg.truncated && msg.fullOutputPath) metadata.push(`Full output path: ${msg.fullOutputPath}`);
+	return `[Bash execution @ ${time}]\nCommand: ${msg.command}\nOutput:\n${msg.output}\n${metadata.join("\n")}`;
+}
+
+function renderEmptyAssistantResult(msg: { stopReason?: unknown; errorMessage?: unknown; rawStopReason?: unknown }, time: string): string | null {
+	if (msg.stopReason !== "stop" && msg.stopReason !== "error" && msg.stopReason !== "aborted") return null;
+	const lines = [
+		`[Assistant @ ${time}]: [empty assistant ${msg.stopReason} result]`,
+		`Stop reason: ${msg.stopReason}`,
+	];
+	if (typeof msg.errorMessage === "string" && msg.errorMessage.trim()) lines.push(`Error message: ${msg.errorMessage}`);
+	if (typeof msg.rawStopReason === "string" && msg.rawStopReason.trim()) lines.push(`Raw stop reason: ${msg.rawStopReason}`);
+	return lines.join("\n");
+}
+
+function serializeMessage(message: unknown): string | null {
+	if (!message || typeof message !== "object") return null;
+	const msg = message as SerializableMessage;
+	const time = formatTimestamp(msg.timestamp);
+	if (msg.role === "bashExecution") return renderBashExecution(msg, time);
+	if (msg.role === "user") {
+		const text = strictTextAndKnownImages(msg.content);
+		return text === undefined ? null : `[User @ ${time}]: ${text}`;
+	}
+	if (msg.role === "assistant") {
+		if (!isSupportedAssistantContent(msg.content)) return null;
+		const body = textAndPlaceholders(msg.content, {
+			includeThinking: true,
+			omitRedactedThinking: true,
+		})
+			.split("\n")
+			.filter(Boolean)
+			.join("\n");
+		if (!body) return renderEmptyAssistantResult(msg, time);
+		return `[Assistant @ ${time}]: ${body}`;
+	}
+	if (msg.role !== "toolResult" || typeof msg.toolName !== "string" || !msg.toolName) return null;
+	const text = strictTextAndKnownImages(msg.content);
+	return text === undefined ? null : `[Tool result for ${msg.toolName} @ ${time}]: ${text}`;
 }
 
 export function serializeConversation(messages: Message[]): string {
 	return messages
-		.map((msg): string | null => {
-			const time = formatTimestamp(msg.timestamp);
-			if (msg.role === "user") {
-				const text = textOnly(msg.content);
-				return `[User @ ${time}]: ${text}`;
-			}
-			if (msg.role === "assistant") {
-				const body = textAndPlaceholders(msg.content, {
-					includeThinking: true,
-					omitRedactedThinking: true,
-				})
-					.split("\n")
-					.filter(Boolean)
-					.join("\n");
-				if (!body) return null;
-				return `[Assistant @ ${time}]: ${body}`;
-			}
-			const text = textOnly(msg.content);
-			return `[Tool result for ${(msg as ToolResultMessage).toolName} @ ${time}]: ${text}`;
-		})
+		.map((message) => serializeMessage(message))
 		.filter((line): line is string => line !== null)
 		.join("\n\n");
 }
@@ -118,18 +197,15 @@ export type RenderableEntry = {
 	summary?: unknown;
 };
 
-function renderCustomMessage(entry: RenderableEntry, options: { recallFormat: boolean }): string {
+function renderCustomMessage(
+	entry: RenderableEntry,
+	options: { recallFormat: boolean },
+): string | null {
 	const time = options.recallFormat ? formatRecallTimestamp(entry.timestamp) : formatTimestamp(entry.timestamp);
 	const text = options.recallFormat
 		? textAndPlaceholders(entry.content)
-		: typeof entry.content === "string"
-			? entry.content
-			: Array.isArray(entry.content)
-				? (entry.content as Array<{ type?: string; text?: string }>)
-						.filter((b) => b?.type === "text" && typeof b.text === "string")
-						.map((b) => b.text as string)
-						.join("\n")
-				: "";
+		: strictTextAndKnownImages(entry.content);
+	if (text === undefined) return null;
 	if (options.recallFormat) {
 		const origin = entry.customType ? `Custom message (${entry.customType})` : "Custom message";
 		return `[${origin} @ ${time}]: ${text}`;
@@ -147,7 +223,8 @@ export function serializeBranchEntries(entries: RenderableEntry[]): string {
 			continue;
 		}
 		if (entry.type === "custom_message") {
-			blocks.push(renderCustomMessage(entry, { recallFormat: false }));
+			const part = renderCustomMessage(entry, { recallFormat: false });
+			if (part) blocks.push(part);
 			continue;
 		}
 		if (entry.type === "branch_summary" && typeof entry.summary === "string") {
@@ -170,31 +247,14 @@ export type SourceAddressedSerializationOptions = {
 	maxTokens?: number;
 };
 
-const SOURCE_OMISSION_MARKER =
-	"\n\n[… middle omitted: source exceeds observer input budget; original source remains in the session ledger …]\n\n";
-
-function truncateSourceBlockToTokenBudget(label: string, rendered: string, maxTokens: number): string | undefined {
-	const required = `${label}\n${SOURCE_OMISSION_MARKER}`;
-	if (estimateStringTokens(required) > maxTokens) return undefined;
-	const full = `${label}\n${rendered}`;
-	if (estimateStringTokens(full) <= maxTokens) return full;
-	const maxChars = Math.max(1, maxTokens * 4);
-	const fixed = `${label}\n${SOURCE_OMISSION_MARKER}`;
-	const retainedChars = maxChars - fixed.length;
-	const headChars = Math.ceil(retainedChars / 2);
-	const tailChars = retainedChars - headChars;
-	return `${label}\n${rendered.slice(0, headChars)}${SOURCE_OMISSION_MARKER}${tailChars > 0 ? rendered.slice(-tailChars) : ""}`;
-}
-
 function isSourceRenderableEntry(entry: RenderableEntry): boolean {
 	return entry.type === "message" || entry.type === "custom_message" || entry.type === "branch_summary";
 }
 
 /**
- * Serialize complete source entries up to the token budget. If the first entry
- * alone exceeds the budget, include a clearly marked head/tail excerpt so one
- * pathological tool result cannot permanently block observation coverage.
- * The original ledger entry is never modified and remains recallable by id.
+ * Serialize complete source entries up to the token budget. Unsupported input
+ * or a first entry that exceeds the budget refuses progress rather than treating
+ * unseen or excerpted content as covered. Recall still reads the original ledger.
  */
 export function serializeSourceAddressedBranchEntries(
 	entries: RenderableEntry[],
@@ -208,7 +268,7 @@ export function serializeSourceAddressedBranchEntries(
 	for (const entry of entries) {
 		if (!entry.id || !isSourceRenderableEntry(entry)) continue;
 		const rendered = serializeBranchEntries([entry]);
-		if (!rendered.trim()) continue;
+		if (!rendered.trim()) break;
 		const label = `[Source entry id: ${entry.id}]`;
 		const block = `${label}\n${rendered}`;
 		const separator = blocks.length > 0 ? "\n\n" : "";
@@ -216,13 +276,7 @@ export function serializeSourceAddressedBranchEntries(
 		const maxTokens = options.maxTokens;
 
 		if (maxTokens !== undefined && estimatedTokens + blockTokens > maxTokens) {
-			if (blocks.length > 0) break;
-			const excerpt = truncateSourceBlockToTokenBudget(label, rendered, maxTokens);
-			if (!excerpt) break;
-			blocks.push(excerpt);
-			sourceEntryIds.push(entry.id);
-			truncatedSourceEntryIds.push(entry.id);
-			estimatedTokens = estimateStringTokens(excerpt);
+			if (blocks.length === 0) truncatedSourceEntryIds.push(entry.id);
 			break;
 		}
 
@@ -237,8 +291,9 @@ export function serializeSourceAddressedBranchEntries(
 
 function renderRecallMessage(entry: RenderableEntry): string | null {
 	if (!entry.message || typeof entry.message !== "object") return null;
-	const msg = entry.message as Message;
+	const msg = entry.message as SerializableMessage;
 	const time = formatRecallTimestamp(msg.timestamp, entry.timestamp);
+	if (msg.role === "bashExecution") return renderBashExecution(msg, time);
 	if (msg.role === "user") {
 		return `[User @ ${time}]: ${textAndPlaceholders(msg.content)}`;
 	}
@@ -250,7 +305,7 @@ function renderRecallMessage(entry: RenderableEntry): string | null {
 			.split("\n")
 			.filter(Boolean)
 			.join("\n");
-		if (!body) return null;
+		if (!body) return renderEmptyAssistantResult(msg, time);
 		return `[Assistant @ ${time}]: ${body}`;
 	}
 	return `[Tool result: ${(msg as ToolResultMessage).toolName} @ ${time}]: ${textAndPlaceholders(msg.content)}`;

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { Runtime } from "../src/runtime.js";
+import { usageModel } from "./fixtures/usage.js";
 
 function modelRegistry(args: { found?: unknown; auth?: unknown } = {}) {
 	return {
@@ -19,7 +20,17 @@ describe("Runtime V3 behavior", () => {
 		const result = await runtime.resolveModel({ model: { provider: "openai" }, modelRegistry: registry, hasUI: false });
 
 		expect(registry.find).toHaveBeenCalledWith("anthropic", "configured");
-		expect(result).toEqual({ ok: true, model: configured, apiKey: "key", headers: { test: "yes" } });
+		expect(result).toEqual({
+			ok: true,
+			model: configured,
+			apiKey: "key",
+			headers: { test: "yes" },
+			env: undefined,
+			usageModelSelection: {
+				requestedModel: { selection: "configured", provider: "anthropic", id: "configured" },
+				modelFallback: "none",
+			},
+		});
 	});
 
 	it("falls back to session model and notifies when configured model is missing", async () => {
@@ -38,6 +49,118 @@ describe("Runtime V3 behavior", () => {
 		);
 	});
 
+	it("records configured fallback attribution when the configured model is not found", async () => {
+		const runtime = new Runtime();
+		const registry = modelRegistry();
+		runtime.config = { ...runtime.config, model: { provider: "openai", id: "missing", thinking: "low" } };
+
+		const result = await runtime.resolveModel({ model: usageModel, modelRegistry: registry, hasUI: false });
+
+		expect(result).toMatchObject({
+			ok: true,
+			model: usageModel,
+			usageModelSelection: {
+				requestedModel: { selection: "configured", provider: "openai", id: "missing" },
+				modelFallback: "configured-model-unavailable",
+			},
+		});
+	});
+
+	it("records session selection when no configured model exists", async () => {
+		const runtime = new Runtime();
+		const registry = modelRegistry();
+
+		const result = await runtime.resolveModel({ model: usageModel, modelRegistry: registry, hasUI: false });
+
+		expect(result).toMatchObject({
+			ok: true,
+			usageModelSelection: {
+				requestedModel: { selection: "session", provider: "openai", id: "usage-test" },
+				modelFallback: "none",
+			},
+		});
+	});
+
+	it("records configured selection without request endpoint metadata", async () => {
+		const runtime = new Runtime();
+		const configured = { ...usageModel, baseUrl: "https://configured.example.test" };
+		const registry = modelRegistry({
+			found: configured,
+			auth: { ok: true, apiKey: "test", baseUrl: "https://request.example.test" },
+		});
+		runtime.config = { ...runtime.config, model: { provider: "openai", id: "usage-test" } };
+
+		const result = await runtime.resolveModel({ model: { ...usageModel, id: "session" }, modelRegistry: registry, hasUI: false });
+
+		expect(result).toMatchObject({
+			ok: true,
+			usageModelSelection: {
+				requestedModel: { selection: "configured", provider: "openai", id: "usage-test" },
+				modelFallback: "none",
+			},
+		});
+		if (!result.ok) throw new Error("model resolution failed");
+		expect(result.usageModelSelection).not.toHaveProperty("baseUrl");
+		expect(JSON.stringify(result.usageModelSelection)).not.toContain("request.example.test");
+	});
+
+	it("keeps configured fallback attribution immutable while authentication is pending", async () => {
+		const runtime = new Runtime();
+		let releaseAuth: ((value: { ok: true; apiKey: string }) => void) | undefined;
+		const registry = {
+			find: vi.fn(() => undefined),
+			getApiKeyAndHeaders: vi.fn(() => new Promise<{ ok: true; apiKey: string }>((resolve) => { releaseAuth = resolve; })),
+		};
+		const sessionModel = { ...usageModel };
+		runtime.config = { ...runtime.config, model: { provider: "openai", id: "missing" } };
+
+		const resolution = runtime.resolveModel({ model: sessionModel, modelRegistry: registry, hasUI: false });
+		runtime.config = { ...runtime.config, model: { provider: "changed", id: "changed" } };
+		sessionModel.provider = "changed";
+		sessionModel.id = "changed";
+		releaseAuth?.({ ok: true, apiKey: "test" });
+
+		await expect(resolution).resolves.toMatchObject({
+			ok: true,
+			usageModelSelection: {
+				requestedModel: { selection: "configured", provider: "openai", id: "missing" },
+				modelFallback: "configured-model-unavailable",
+			},
+		});
+	});
+
+	it("records fallback when configured and session IDs match but configured lookup fails", async () => {
+		const runtime = new Runtime();
+		const registry = modelRegistry();
+		runtime.config = { ...runtime.config, model: { provider: "openai", id: "usage-test" } };
+
+		const result = await runtime.resolveModel({ model: usageModel, modelRegistry: registry, hasUI: false });
+
+		expect(result).toMatchObject({
+			ok: true,
+			usageModelSelection: {
+				requestedModel: { selection: "configured", provider: "openai", id: "usage-test" },
+				modelFallback: "configured-model-unavailable",
+			},
+		});
+	});
+
+	it("omits attribution for a malformed selected model identity", async () => {
+		const runtime = new Runtime();
+		const registry = modelRegistry();
+
+		const result = await runtime.resolveModel({ model: { provider: "openai" }, modelRegistry: registry, hasUI: false });
+
+		expect(result).toEqual({
+			ok: true,
+			model: { provider: "openai" },
+			apiKey: "key",
+			headers: { test: "yes" },
+			env: undefined,
+			usageModelSelection: undefined,
+		});
+	});
+
 	it("returns model resolution failures", async () => {
 		const runtime = new Runtime();
 		await expect(runtime.resolveModel({ model: undefined, modelRegistry: modelRegistry(), hasUI: false })).resolves.toEqual({
@@ -46,10 +169,12 @@ describe("Runtime V3 behavior", () => {
 		});
 
 		const registry = modelRegistry({ auth: { ok: false } });
-		await expect(runtime.resolveModel({ model: { provider: "anthropic" }, modelRegistry: registry, hasUI: false })).resolves.toEqual({
+		const result = await runtime.resolveModel({ model: { provider: "anthropic" }, modelRegistry: registry, hasUI: false });
+		expect(result).toEqual({
 			ok: false,
 			reason: 'no API key or auth headers for provider "anthropic"',
 		});
+		expect(result).not.toHaveProperty("usageModelSelection");
 	});
 
 	it("accepts OAuth-shaped auth (headers only, no apiKey)", async () => {
@@ -66,6 +191,11 @@ describe("Runtime V3 behavior", () => {
 			model,
 			apiKey: undefined,
 			headers: { Authorization: "Bearer oauth-token" },
+			env: undefined,
+			usageModelSelection: {
+				requestedModel: { selection: "session", provider: "kimi-coding", id: "kimi-for-coding" },
+				modelFallback: "none",
+			},
 		});
 	});
 
@@ -76,7 +206,17 @@ describe("Runtime V3 behavior", () => {
 
 		const result = await runtime.resolveModel({ model, modelRegistry: registry, hasUI: false });
 
-		expect(result).toEqual({ ok: true, model, apiKey: "sk-ant-key", headers: undefined });
+		expect(result).toEqual({
+			ok: true,
+			model,
+			apiKey: "sk-ant-key",
+			headers: undefined,
+			env: undefined,
+			usageModelSelection: {
+				requestedModel: { selection: "session", provider: "anthropic", id: "claude" },
+				modelFallback: "none",
+			},
+		});
 	});
 
 	it.each([
@@ -155,50 +295,12 @@ describe("Runtime V3 behavior", () => {
 		});
 	});
 
-	it("tracks consolidation task state", async () => {
-		const runtime = new Runtime();
-		let release: (() => void) | undefined;
-		const work = new Promise<void>((resolve) => {
-			release = resolve;
-		});
-
-		const promise = runtime.launchConsolidationTask({ hasUI: false }, async () => {
-			runtime.consolidationPhase = "observer";
-			await work;
-		});
-
-		expect(runtime.consolidationInFlight).toBe(true);
-		expect(runtime.consolidationPromise).toBe(promise);
-		expect(runtime.consolidationPhase).toBe("observer");
-		release?.();
-		await promise;
-		expect(runtime.consolidationInFlight).toBe(false);
-		expect(runtime.consolidationPromise).toBeNull();
-		expect(runtime.consolidationPhase).toBeUndefined();
-	});
-
-	it("records stage-specific consolidation errors", () => {
-		const runtime = new Runtime();
-		const notify = vi.fn();
-
-		expect(runtime.recordConsolidationStageError({ hasUI: true, ui: { notify } }, "observer", new Error("observe failed"))).toBe("observe failed");
-		expect(runtime.recordConsolidationStageError({ hasUI: true, ui: { notify } }, "reflector", new Error("reflect failed"))).toBe("reflect failed");
-		expect(runtime.recordConsolidationStageError({ hasUI: true, ui: { notify } }, "dropper", "drop failed")).toBe("drop failed");
-
-		expect(runtime.lastObserverError).toBe("observe failed");
-		expect(runtime.lastReflectorError).toBe("reflect failed");
-		expect(runtime.lastDropperError).toBe("drop failed");
-		expect(notify).toHaveBeenCalledWith("Observational memory: observer failed: observe failed", "warning");
-		expect(notify).toHaveBeenCalledWith("Observational memory: reflector failed: reflect failed", "warning");
-		expect(notify).toHaveBeenCalledWith("Observational memory: dropper failed: drop failed", "warning");
-	});
-
 	it("keeps compaction flags independent", () => {
 		const runtime = new Runtime();
 		runtime.compactInFlight = true;
 		runtime.compactHookInFlight = true;
-		expect(runtime.consolidationInFlight).toBe(false);
-		expect(runtime.consolidationPhase).toBeUndefined();
+		expect(runtime.memory.observer.owner).toBeUndefined();
+		expect(runtime.memory.maintenance.owner).toBeUndefined();
 	});
 
 	it("forwards env and baseUrl from model registry", async () => {
@@ -222,7 +324,14 @@ describe("Runtime V3 behavior", () => {
 			apiKey: "test-key",
 			headers: { Authorization: "Bearer test" },
 			env: { CLOUDFLARE_ACCOUNT_ID: "abc123" },
-			baseUrl: "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1"
+			usageModelSelection: {
+				requestedModel: {
+					selection: "session",
+					provider: "cloudflare-workers-ai",
+					id: "@cf/mistralai/mistral-small-3.1-24b-instruct",
+				},
+				modelFallback: "none",
+			},
 		});
 	});
 });

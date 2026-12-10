@@ -3,35 +3,113 @@ import { observationPoolMetrics } from "../agents/dropper/pool.js";
 import { resolveCompactAfterTokens } from "../config.js";
 import type { Runtime } from "../runtime.js";
 import {
-	diffProjection,
 	foldLedger,
-	fullProjection,
+	isSourceEntry,
+	latestCoverageIndex,
 	rawTokensSinceLastCompaction,
 	rawTokensSinceObservationCoverage,
-	rawTokensSinceReflectionCoverage,
+	reflectionBacklog,
 	visibleProjection,
+	OM_OBSERVATIONS_RECORDED,
 	type Entry,
 } from "../session-ledger/index.js";
+import { deriveMemoryPublication } from "./publication.js";
 
-function pct(current: number, total: number): number {
-	return total > 0 ? Math.round((current / total) * 100) : 0;
+const MAX_ERROR_CHARS = 160;
+
+function bounded(value: string | undefined): string | undefined {
+	if (!value) return undefined;
+	return value.length <= MAX_ERROR_CHARS ? value : `${value.slice(0, MAX_ERROR_CHARS - 1)}…`;
 }
 
-function tokenSum(items: { tokenCount: number }[]): number {
-	return items.reduce((sum, item) => sum + item.tokenCount, 0);
+export type MemoryStatus = ReturnType<typeof deriveMemoryStatus>;
+
+export function deriveMemoryStatus(entries: Entry[], runtime: Runtime, contextWindow?: number) {
+	const folded = foldLedger(entries);
+	const visible = visibleProjection(entries);
+	const coverageIndex = latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED);
+	const observerPendingSources = entries.slice(coverageIndex + 1).filter(isSourceEntry).length;
+	const reflection = reflectionBacklog(entries);
+	const activePool = observationPoolMetrics(folded.activeObservations, runtime.config.observationsPoolTargetTokens);
+	const publication = deriveMemoryPublication(entries);
+	const compactThreshold = resolveCompactAfterTokens(runtime.config, contextWindow);
+	const policy = runtime.compactionPolicy.snapshot();
+	return {
+		passive: runtime.config.passive === true,
+		policyMode: policy.mode,
+		policyReason: bounded(policy.reason),
+		heldWork: policy.heldWork,
+		observerPendingSources,
+		observerPendingTokens: rawTokensSinceObservationCoverage(entries),
+		reflectionPendingObservations: reflection.pendingObservationIds.length,
+		activeObservations: folded.activeObservations.length,
+		recordedObservations: folded.observations.length,
+		droppedObservations: folded.droppedObservationIds.size,
+		recordedReflections: folded.reflections.length,
+		visibleObservations: visible.observations.length,
+		visibleReflections: visible.reflections.length,
+		poolTokens: activePool.observationTokens,
+		poolTargetTokens: runtime.config.observationsPoolTargetTokens,
+		poolExcessTokens: Math.max(0, activePool.observationTokens - runtime.config.observationsPoolTargetTokens),
+		maintenancePhase: runtime.memory.maintenance.phase,
+		observerRunning: runtime.memory.observer.owner !== undefined,
+		maintenanceRunning: runtime.memory.maintenance.owner !== undefined,
+		observerError: bounded(runtime.memory.observer.lastError),
+		maintenanceError: bounded(runtime.memory.maintenance.lastError),
+		maintenanceErrorPhase: runtime.memory.maintenance.lastErrorPhase,
+		latestCompaction: publication.latestCompaction,
+		latestOmSnapshot: publication.latestOmSnapshot,
+		compactionSourceTokens: rawTokensSinceLastCompaction(entries),
+		compactThreshold,
+	};
 }
 
-function addedSuffix(count: number): string | undefined {
-	return count > 0 ? `+${count.toLocaleString()}` : undefined;
+function dated(kind: string, date: string | undefined): string {
+	return date ? `${kind} at ${date}` : `${kind} (date unavailable)`;
 }
 
-function removedSuffix(count: number): string | undefined {
-	return count > 0 ? `-${count.toLocaleString()}` : undefined;
+function maintenanceLabel(phase: MemoryStatus["maintenancePhase"]): string {
+	if (phase === "reflector") return "reflecting";
+	if (phase === "dropper") return "cleaning";
+	if (phase === "idle") return "waiting";
+	return phase;
 }
 
-function appendSuffixes(line: string, suffixes: (string | undefined)[]): string {
-	const rendered = suffixes.filter((suffix): suffix is string => suffix !== undefined);
-	return rendered.length > 0 ? `${line} ${rendered.join(" ")}` : line;
+export function renderStatusWidget(status: MemoryStatus): string[] {
+	const publication = status.latestCompaction
+		? dated(`${status.latestCompaction.kind} compaction`, status.latestCompaction.date)
+		: "unpublished";
+	const omSnapshot = !status.latestOmSnapshot
+		? "no OM snapshot"
+		: status.latestOmSnapshot.date
+			? `last OM snapshot ${status.latestOmSnapshot.date}`
+			: "last OM snapshot date unavailable";
+	const lines = [
+		`OM policy: ${status.policyMode}${status.heldWork > 0 ? ` · ${status.heldWork} held` : ""}`,
+		`Observer: ${status.observerPendingSources.toLocaleString()} source entr${status.observerPendingSources === 1 ? "y" : "ies"} (~${status.observerPendingTokens.toLocaleString()} tokens)${status.observerRunning ? " · running" : ""}`,
+		`Reflection: ${status.reflectionPendingObservations.toLocaleString()} active observation${status.reflectionPendingObservations === 1 ? "" : "s"} · maintenance ${maintenanceLabel(status.maintenancePhase)}`,
+		`Pool: ~${status.poolTokens.toLocaleString()} / ${status.poolTargetTokens.toLocaleString()} target tokens${status.poolExcessTokens > 0 ? ` · ~${status.poolExcessTokens.toLocaleString()} over target` : ""}`,
+		`Published: ${publication} · ${omSnapshot}`,
+	];
+	if (status.passive) lines.unshift("Passive: background workers and OM auto-compaction disabled");
+	if (status.policyReason) lines.push(`OM pause: ${status.policyReason}`);
+	if (status.observerError) lines.push(`Observer error: ${status.observerError}`);
+	if (status.maintenanceError) lines.push(`Maintenance ${maintenanceLabel(status.maintenanceErrorPhase ?? status.maintenancePhase)} error: ${status.maintenanceError}`);
+	return lines;
+}
+
+export function renderDetailedStatus(status: MemoryStatus): string[] {
+	return [
+		...(status.passive ? ["── Mode ──", "Passive: automatic memory workers and auto-compaction disabled; commands and recall remain available", ""] : []),
+		"── Memory ──",
+		`Observations: ${status.recordedObservations} recorded / ${status.droppedObservations} dropped / ${status.activeObservations} active / ${status.visibleObservations} in last OM snapshot`,
+		`Reflections: ${status.recordedReflections} recorded / ${status.visibleReflections} in last OM snapshot`,
+		`Current active memory: ${status.activeObservations} observations / ${status.recordedReflections} reflections`,
+		"",
+		"── Continuous work ──",
+		...renderStatusWidget(status),
+		`Compaction source clock (retained tail included): ~${status.compactionSourceTokens.toLocaleString()} / ${status.compactThreshold.toLocaleString()} estimated source tokens`,
+	];
 }
 
 export function registerStatusCommand(pi: ExtensionAPI, runtime: Runtime): void {
@@ -40,72 +118,8 @@ export function registerStatusCommand(pi: ExtensionAPI, runtime: Runtime): void 
 		handler: async (_args, ctx) => {
 			runtime.ensureConfig(ctx.cwd);
 			const entries = ctx.sessionManager.getBranch() as Entry[];
-			const folded = foldLedger(entries);
-			const visible = visibleProjection(entries);
-			const full = fullProjection(entries);
-			const drift = diffProjection(visible, full);
-
-			const visibleObservationTokens = tokenSum(visible.observations);
-			const visibleReflectionTokens = tokenSum(visible.reflections);
-			const activeObservationPool = observationPoolMetrics(folded.activeObservations, runtime.config.observationsPoolTargetTokens);
-			const observationLine = appendSuffixes(
-				`Observations: ${folded.observations.length} recorded / ${folded.droppedObservationIds.size} dropped / ${folded.activeObservations.length} active / ${visible.observations.length} visible`,
-				[
-					addedSuffix(drift.observationsOnlyInFull.length),
-					removedSuffix(drift.droppedOnlyInFull.length),
-				],
-			);
-			const reflectionLine = appendSuffixes(
-				`Reflections:  ${folded.reflections.length} recorded / ${visible.reflections.length} visible`,
-				[addedSuffix(drift.reflectionsOnlyInFull.length)],
-			);
-			const obsProgress = rawTokensSinceObservationCoverage(entries);
-			const reflectionProgress = rawTokensSinceReflectionCoverage(entries);
-			const compactionProgress = rawTokensSinceLastCompaction(entries);
 			const contextWindow = typeof ctx.model?.contextWindow === "number" ? ctx.model.contextWindow : undefined;
-			const compactThreshold = resolveCompactAfterTokens(runtime.config, contextWindow);
-
-			const passiveLines = runtime.config.passive === true
-				? [
-					"── Mode ──",
-					"Passive: automatic memory workers and auto-compaction disabled; manual/Pi compaction, commands, and recall remain active",
-					"",
-				]
-				: [];
-
-			const lines = [
-				...passiveLines,
-				"── Memory ──",
-				observationLine,
-				reflectionLine,
-				"",
-				"── Activity ──",
-				`Next observation: ~${obsProgress.toLocaleString()} / ${runtime.config.observeAfterTokens.toLocaleString()} tokens (${pct(obsProgress, runtime.config.observeAfterTokens)}%)`,
-				`Next reflection:  ~${reflectionProgress.toLocaleString()} / ${runtime.config.reflectAfterTokens.toLocaleString()} tokens (${pct(reflectionProgress, runtime.config.reflectAfterTokens)}%)`,
-				`Next compaction:  ~${compactionProgress.toLocaleString()} / ${compactThreshold.toLocaleString()} estimated source tokens (${pct(compactionProgress, compactThreshold)}%)`,
-				`Visible observation pool: ~${visibleObservationTokens.toLocaleString()} / ${runtime.config.observationsPoolMaxTokens.toLocaleString()} tokens (${pct(visibleObservationTokens, runtime.config.observationsPoolMaxTokens)}%)`,
-				`Active observation pool: ~${activeObservationPool.observationTokens.toLocaleString()} / ${runtime.config.observationsPoolTargetTokens.toLocaleString()} target tokens (${pct(activeObservationPool.observationTokens, runtime.config.observationsPoolTargetTokens)}%)`,
-				`Reflection pool:         ~${visibleReflectionTokens.toLocaleString()} tokens`,
-			];
-
-			if (runtime.consolidationInFlight || runtime.compactInFlight || runtime.compactHookInFlight) {
-				lines.push("", "── In flight ──");
-				if (runtime.consolidationInFlight) {
-					const phase = runtime.consolidationPhase ? ` (${runtime.consolidationPhase})` : "";
-					lines.push(`Consolidation: running${phase}`);
-				}
-				if (runtime.compactInFlight) lines.push("Auto-compaction: running");
-				if (runtime.compactHookInFlight) lines.push("Compaction hook: running");
-			}
-
-			if (runtime.lastObserverError || runtime.lastReflectorError || runtime.lastDropperError) {
-				lines.push("", "── Last error ──");
-				if (runtime.lastObserverError) lines.push(`Observer: ${runtime.lastObserverError}`);
-				if (runtime.lastReflectorError) lines.push(`Reflector: ${runtime.lastReflectorError}`);
-				if (runtime.lastDropperError) lines.push(`Dropper: ${runtime.lastDropperError}`);
-			}
-
-			ctx.ui.notify(lines.join("\n"), "info");
+			ctx.ui.notify(renderDetailedStatus(deriveMemoryStatus(entries, runtime, contextWindow)).join("\n"), "info");
 		},
 	});
 }

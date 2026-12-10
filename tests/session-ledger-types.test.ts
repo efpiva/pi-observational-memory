@@ -4,11 +4,15 @@ import {
 	OM_FOLDED,
 	OM_OBSERVATIONS_DROPPED,
 	OM_OBSERVATIONS_RECORDED,
+	OM_REFLECTION_COVERAGE,
 	OM_REFLECTIONS_RECORDED,
+	buildReflectionCoverageData,
 	buildObservationsDroppedData,
 	buildObservationsRecordedData,
 	buildReflectionsRecordedData,
 	isMemoryDetails,
+	isReflectionCoverageData,
+	isReflectionCoverageEntry,
 	isObservationsDroppedData,
 	isObservationsDroppedEntry,
 	isObservationsRecordedData,
@@ -33,6 +37,7 @@ describe("session-ledger V3 type guards and builders", () => {
 	it("exports the V3 custom type constants", () => {
 		expect(OM_OBSERVATIONS_RECORDED).toBe("om.observations.recorded");
 		expect(OM_REFLECTIONS_RECORDED).toBe("om.reflections.recorded");
+		expect(OM_REFLECTION_COVERAGE).toBe("om.reflection.coverage");
 		expect(OM_OBSERVATIONS_DROPPED).toBe("om.observations.dropped");
 		expect(OM_FOLDED).toBe("om.folded");
 	});
@@ -83,6 +88,38 @@ describe("session-ledger V3 type guards and builders", () => {
 			observationIds: ["aaaaaaaaaaaa"],
 			coversUpToId: "ref-entry-1",
 		});
+	});
+
+	it("builds and validates exact reflection examination progress", () => {
+		expect(buildReflectionCoverageData("obs-batch-1", "raw-1")).toEqual({
+			version: 1,
+			observationEntryId: "obs-batch-1",
+			coversUpToId: "raw-1",
+		});
+		expect(buildReflectionCoverageData("", "raw-1")).toBeUndefined();
+		expect(buildReflectionCoverageData("obs-batch-1", "")).toBeUndefined();
+		expect(isReflectionCoverageData({ version: 1, observationEntryId: "obs-batch-1", coversUpToId: "raw-1" })).toBe(true);
+		expect(isReflectionCoverageData({ version: 2, observationEntryId: "obs-batch-1", coversUpToId: "raw-1" })).toBe(false);
+		expect(isReflectionCoverageData({ version: 1, observationEntryId: "", coversUpToId: "raw-1" })).toBe(false);
+		expect(isReflectionCoverageData({ version: 1, observationEntryId: "obs-batch-1", coversUpToId: "" })).toBe(false);
+		expect(isReflectionCoverageEntry({
+			type: "custom", id: "receipt-1", customType: OM_REFLECTION_COVERAGE,
+			data: { version: 1, observationEntryId: "obs-batch-1", coversUpToId: "raw-1" },
+		})).toBe(true);
+	});
+
+	it("adds an optional observation batch to nonempty reflections while accepting legacy records", () => {
+		const reflections = [reflection("eeeeeeeeeeee", ["aaaaaaaaaaaa"])];
+		expect(buildReflectionsRecordedData(reflections, "raw-1", "obs-batch-1")).toEqual({
+			reflections,
+			coversUpToId: "raw-1",
+			observationEntryId: "obs-batch-1",
+		});
+		expect(buildReflectionsRecordedData(reflections, "raw-1")).toEqual({ reflections, coversUpToId: "raw-1" });
+		expect(buildReflectionsRecordedData(reflections, "raw-1", "")).toBeUndefined();
+		expect(isReflectionsRecordedData({ reflections, coversUpToId: "raw-1" })).toBe(true);
+		expect(isReflectionsRecordedData({ reflections, coversUpToId: "raw-1", observationEntryId: "obs-batch-1" })).toBe(true);
+		expect(isReflectionsRecordedData({ reflections, coversUpToId: "raw-1", observationEntryId: "" })).toBe(false);
 	});
 
 	it("recognizes V3 memory entries", () => {

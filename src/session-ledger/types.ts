@@ -1,6 +1,10 @@
 export const OM_OBSERVATIONS_RECORDED = "om.observations.recorded";
 export const OM_REFLECTIONS_RECORDED = "om.reflections.recorded";
+/** Versioned receipt acknowledging examination of a physical observation batch. */
+export const OM_REFLECTION_COVERAGE = "om.reflection.coverage";
 export const OM_OBSERVATIONS_DROPPED = "om.observations.dropped";
+/** Versioned coverage-only receipt for a clean-empty manual observer chunk. */
+export const OM_OBSERVATION_COVERAGE = "om.observation.coverage";
 export const OM_FOLDED = "om.folded";
 
 export const RELEVANCE_VALUES = ["low", "medium", "high", "critical"] as const;
@@ -20,6 +24,9 @@ export type Entry = {
 	data?: unknown;
 	details?: unknown;
 	firstKeptEntryId?: string;
+	tokensBefore?: number;
+	usage?: unknown;
+	fromHook?: boolean;
 };
 
 export type Observation = {
@@ -46,10 +53,22 @@ export type ObservationsRecordedEntryData = {
 export type ReflectionsRecordedEntryData = {
 	reflections: Reflection[];
 	coversUpToId: string;
+	observationEntryId?: string;
+};
+
+export type ReflectionCoverageEntryData = {
+	version: 1;
+	observationEntryId: string;
+	coversUpToId: string;
 };
 
 export type ObservationsDroppedEntryData = {
 	observationIds: string[];
+	coversUpToId: string;
+};
+
+export type ObservationCoverageEntryData = {
+	version: 1;
 	coversUpToId: string;
 };
 
@@ -129,13 +148,24 @@ export function isReflectionsRecordedData(value: unknown): value is ReflectionsR
 		Array.isArray(value.reflections) &&
 		value.reflections.length > 0 &&
 		value.reflections.every(isReflection) &&
-		isNonEmptyString(value.coversUpToId)
+		isNonEmptyString(value.coversUpToId) &&
+		(value.observationEntryId === undefined || isNonEmptyString(value.observationEntryId))
 	);
 }
 
 export function isObservationsDroppedData(value: unknown): value is ObservationsDroppedEntryData {
 	if (!isPlainRecord(value)) return false;
 	return isNonEmptyStringArray(value.observationIds) && isNonEmptyString(value.coversUpToId);
+}
+
+export function isReflectionCoverageData(value: unknown): value is ReflectionCoverageEntryData {
+	if (!isPlainRecord(value)) return false;
+	return value.version === 1 && isNonEmptyString(value.observationEntryId) && isNonEmptyString(value.coversUpToId);
+}
+
+export function isObservationCoverageData(value: unknown): value is ObservationCoverageEntryData {
+	if (!isPlainRecord(value)) return false;
+	return value.version === 1 && isNonEmptyString(value.coversUpToId);
 }
 
 export function isMemoryDetails(value: unknown): value is MemoryDetails {
@@ -167,12 +197,28 @@ export function isReflectionsRecordedEntry(entry: Entry): entry is Entry & {
 	return entry.type === "custom" && entry.customType === OM_REFLECTIONS_RECORDED && isReflectionsRecordedData(entry.data);
 }
 
+export function isReflectionCoverageEntry(entry: Entry): entry is Entry & {
+	type: "custom";
+	customType: typeof OM_REFLECTION_COVERAGE;
+	data: ReflectionCoverageEntryData;
+} {
+	return entry.type === "custom" && entry.customType === OM_REFLECTION_COVERAGE && isReflectionCoverageData(entry.data);
+}
+
 export function isObservationsDroppedEntry(entry: Entry): entry is Entry & {
 	type: "custom";
 	customType: typeof OM_OBSERVATIONS_DROPPED;
 	data: ObservationsDroppedEntryData;
 } {
 	return entry.type === "custom" && entry.customType === OM_OBSERVATIONS_DROPPED && isObservationsDroppedData(entry.data);
+}
+
+export function isObservationCoverageEntry(entry: Entry): entry is Entry & {
+	type: "custom";
+	customType: typeof OM_OBSERVATION_COVERAGE;
+	data: ObservationCoverageEntryData;
+} {
+	return entry.type === "custom" && entry.customType === OM_OBSERVATION_COVERAGE && isObservationCoverageData(entry.data);
 }
 
 export function buildObservationsRecordedData(
@@ -186,9 +232,24 @@ export function buildObservationsRecordedData(
 export function buildReflectionsRecordedData(
 	reflections: Reflection[],
 	coversUpToId: string,
+	observationEntryId?: string,
 ): ReflectionsRecordedEntryData | undefined {
-	if (reflections.length === 0 || !isNonEmptyString(coversUpToId)) return undefined;
-	return { reflections, coversUpToId };
+	if (
+		reflections.length === 0 ||
+		!isNonEmptyString(coversUpToId) ||
+		(observationEntryId !== undefined && !isNonEmptyString(observationEntryId))
+	) return undefined;
+	return observationEntryId === undefined
+		? { reflections, coversUpToId }
+		: { reflections, coversUpToId, observationEntryId };
+}
+
+export function buildReflectionCoverageData(
+	observationEntryId: string,
+	coversUpToId: string,
+): ReflectionCoverageEntryData | undefined {
+	if (!isNonEmptyString(observationEntryId) || !isNonEmptyString(coversUpToId)) return undefined;
+	return { version: 1, observationEntryId, coversUpToId };
 }
 
 export function buildObservationsDroppedData(
@@ -197,4 +258,9 @@ export function buildObservationsDroppedData(
 ): ObservationsDroppedEntryData | undefined {
 	if (observationIds.length === 0 || !isNonEmptyString(coversUpToId)) return undefined;
 	return { observationIds, coversUpToId };
+}
+
+export function buildObservationCoverageData(coversUpToId: string): ObservationCoverageEntryData | undefined {
+	if (!isNonEmptyString(coversUpToId)) return undefined;
+	return { version: 1, coversUpToId };
 }

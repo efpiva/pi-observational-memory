@@ -2,6 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { Runtime } from "../runtime.js";
 import { copyTextToClipboard } from "../clipboard.js";
 import {
+	foldLedger,
 	fullProjection,
 	observationToSummaryLine,
 	reflectionToSummaryLine,
@@ -9,6 +10,7 @@ import {
 	type Entry,
 	type Projection,
 } from "../session-ledger/index.js";
+import { deriveMemoryPublication } from "./publication.js";
 
 function firstArg(args: unknown): string | undefined {
 	if (Array.isArray(args)) return typeof args[0] === "string" ? args[0] : undefined;
@@ -24,8 +26,16 @@ function renderList<T>(items: T[], render: (item: T) => string, empty: string): 
 	return items.length > 0 ? items.map(render).join("\n") : empty;
 }
 
-function renderContentOnlyProjection(projection: Projection, emptyScope: "visible" | "recorded"): string {
+function renderContentOnlyProjection(
+	projection: Projection,
+	heading: string,
+	emptyScope: "published" | "active",
+	note: string,
+): string {
 	return [
+		`── ${heading} ──`,
+		note,
+		"",
 		"── Reflections ──",
 		renderList(projection.reflections, reflectionToSummaryLine, `No ${emptyScope} reflections.`),
 		"",
@@ -59,7 +69,13 @@ export function registerViewCommand(pi: ExtensionAPI, runtime: Runtime, options:
 			};
 
 			if (mode === "full") {
-				await notifyWithCopy(renderContentOnlyProjection(fullProjection(entries), "recorded"));
+				const folded = foldLedger(entries);
+				await notifyWithCopy(renderContentOnlyProjection(
+					fullProjection(entries),
+					"Current active memory (after drops)",
+					"active",
+					`${folded.observations.length} total recorded observations; ${folded.droppedObservationIds.size} dropped. This view is active memory, not all historical records.`,
+				));
 				return;
 			}
 
@@ -68,7 +84,21 @@ export function registerViewCommand(pi: ExtensionAPI, runtime: Runtime, options:
 				return;
 			}
 
-			await notifyWithCopy(renderContentOnlyProjection(visibleProjection(entries), "visible"));
+			const published = deriveMemoryPublication(entries);
+			const snapshotLabel = published.latestOmSnapshot
+				? published.latestOmSnapshot.date ?? "date unavailable"
+				: "no snapshot";
+			const latestNote = published.latestCompaction
+				? `Latest actual compaction: ${published.latestCompaction.kind} at ${published.latestCompaction.date ?? "date unavailable"}.`
+				: "No compaction has been published.";
+			await notifyWithCopy(renderContentOnlyProjection(
+				visibleProjection(entries),
+				`Last published OM memory · ${snapshotLabel}`,
+				"published",
+				published.latestOmSnapshot
+					? `Snapshot date: ${snapshotLabel}. ${latestNote} Active records after the snapshot are not shown here.`
+					: `No OM snapshot has been published. ${latestNote}`,
+			));
 		},
 	});
 }

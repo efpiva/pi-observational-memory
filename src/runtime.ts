@@ -1,9 +1,44 @@
 import { type Config, DEFAULTS, loadConfig } from "./config.js";
+import { createMemoryCoordinatorState, type MemoryCoordinatorState } from "./coordinator.js";
+import type { MemoryContext } from "./memory-work.js";
 import { debugLog } from "./debug-log.js";
+import { CompactionPolicy } from "./compaction-policy.js";
+import type { UsageModelSelection } from "./usage-log.js";
 
 export type ResolveResult =
-	| { ok: true; model: unknown; apiKey?: string; headers?: Record<string, string>; env?: Record<string, string>; baseUrl?: string }
+	| {
+		ok: true;
+		model: unknown;
+		apiKey?: string;
+		headers?: Record<string, string>;
+		env?: Record<string, string>;
+		usageModelSelection?: UsageModelSelection;
+	}
 	| { ok: false; reason: string };
+
+export type ProactiveCompactionDecisionReason =
+	| "missing discard boundary"
+	| "observation coverage incomplete through the prepared discard boundary"
+	| "projection omits observations from discarded source history"
+	| "OM projection is empty";
+
+export type ProactiveCompactionDecision = {
+	firstKeptEntryId: string;
+	tokensBefore: number;
+	priorCompactionId?: string;
+	reason?: ProactiveCompactionDecisionReason;
+};
+
+export type ProactiveCompactionAttempt = {
+	owner: symbol;
+	generation: number;
+	sessionId: string;
+	sessionFile?: string;
+	priorEntryIds: Set<string>;
+	priorCompactionId?: string;
+	decision?: ProactiveCompactionDecision;
+	decisionAmbiguous: boolean;
+};
 
 /**
  * Mirrors pi's own request-auth acceptance rule (`AgentSession._getRequiredRequestAuth`):
@@ -35,6 +70,24 @@ function countUsableHeaders(headers: unknown): number {
 	).length;
 }
 
+function modelSelection(
+	selection: "configured" | "session",
+	requested: unknown,
+	modelFallback: UsageModelSelection["modelFallback"],
+	selected: unknown,
+): UsageModelSelection | undefined {
+	const requestedIdentity = modelIdentity(requested);
+	if (!requestedIdentity || !modelIdentity(selected)) return undefined;
+	return { requestedModel: { selection, ...requestedIdentity }, modelFallback };
+}
+
+function modelIdentity(value: unknown): { provider: string; id: string } | undefined {
+	if (!value || typeof value !== "object") return undefined;
+	const { provider, id } = value as { provider?: unknown; id?: unknown };
+	if (typeof provider !== "string" || provider.length === 0 || typeof id !== "string" || id.length === 0) return undefined;
+	return { provider, id };
+}
+
 /**
  * How long to wait for the availability re-check in `recheckProviderCredential`, and how
  * long before the same provider may be re-checked again.
@@ -50,7 +103,6 @@ const AVAILABILITY_RECHECK_REARM_MS = 60_000;
 
 type NotifyLevel = "warning" | "info" | "error";
 type Notify = (message: string, type?: NotifyLevel) => void;
-export type ConsolidationPhase = "observer" | "reflector" | "dropper";
 
 /**
  * Whether pi positively reports a working credential source for this model's provider.
@@ -91,50 +143,59 @@ export interface ResolveCtx {
 	ui?: { notify: Notify };
 }
 
-export interface LaunchCtx {
-	hasUI: boolean;
-	ui?: { notify: Notify };
-}
-
 export class Runtime {
 	config: Config = { ...DEFAULTS };
+	memory: MemoryCoordinatorState = createMemoryCoordinatorState();
+	/** Runtime-owned native-compaction and retained-admission policy. */
+	compactionPolicy = new CompactionPolicy();
+	/** Functional success callback used by proactive compaction. */
+	onMemoryProgress?: (ctx: MemoryContext) => void;
+	/** Functional work-state callback, including terminal failure/release. */
+	onMemoryWorkStateChange?: () => void;
+	/** Optional presentation callback. */
+	onMemoryStateChange?: () => void;
+	/** Initialized from config once; command toggles are intentionally not persisted. */
+	statusBarVisible = DEFAULTS.showStatusBar;
 	configLoaded = false;
-	consolidationInFlight = false;
-	consolidationPromise: Promise<void> | null = null;
-	consolidationPhase: ConsolidationPhase | undefined;
 	compactInFlight = false;
 	compactHookInFlight = false;
 	resolveFailureNotified = false;
-	lastObserverError: string | undefined;
-	lastReflectorError: string | undefined;
-	lastDropperError: string | undefined;
+	/** One callback-scoped compaction attempt. Never persisted. */
+	proactiveCompactionAttempt: ProactiveCompactionAttempt | undefined;
 	/** provider -> epoch ms of the last availability re-check (see `recheckProviderCredential`). */
 	availabilityRecheckedAt = new Map<string, number>();
-	/** Deliberate-empty backoff (#23): skip observer re-fires over the same span until enough new tokens arrive. */
-	observerEmptyBackoff: {
-		sessionIdentity: string | undefined;
-		coverageId: string | undefined;
-		tokensAtEmpty: number;
-	} | undefined;
+	proactiveCompactionOwner: symbol | undefined;
+	proactiveCompactionSessionId: string | undefined;
+	proactiveCompactionSourceFrontierId: string | undefined;
+	lastSuccessfulProactiveCompaction: { sessionId: string; sourceFrontierId: string } | undefined;
 
 	ensureConfig(cwd: string): void {
 		if (this.configLoaded) return;
 		this.config = loadConfig(cwd);
+		this.statusBarVisible = this.config.showStatusBar;
 		this.configLoaded = true;
 	}
 
 	async resolveModel(ctx: ResolveCtx): Promise<ResolveResult> {
 		let model = ctx.model;
+		let usageModelSelection: UsageModelSelection | undefined;
 		if (this.config.model) {
-			const configured = ctx.modelRegistry.find(this.config.model.provider, this.config.model.id);
+			const requestedModel = { provider: this.config.model.provider, id: this.config.model.id };
+			const configured = ctx.modelRegistry.find(requestedModel.provider, requestedModel.id);
 			if (configured) {
 				model = configured;
-			} else if (ctx.hasUI && ctx.ui) {
-				ctx.ui.notify(
-					`Observational memory: configured model ${this.config.model.provider}/${this.config.model.id} not found, using session model`,
-					"warning",
-				);
+				usageModelSelection = modelSelection("configured", requestedModel, "none", model);
+			} else {
+				usageModelSelection = modelSelection("configured", requestedModel, "configured-model-unavailable", model);
+				if (ctx.hasUI && ctx.ui) {
+					ctx.ui.notify(
+						`Observational memory: configured model ${requestedModel.provider}/${requestedModel.id} not found, using session model`,
+						"warning",
+					);
+				}
 			}
+		} else {
+			usageModelSelection = modelSelection("session", model, "none", model);
 		}
 		if (!model) return { ok: false, reason: "no model available (session has no model and no observational-memory model configured)" };
 		const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
@@ -218,7 +279,7 @@ export class Runtime {
 			apiKey: auth.apiKey as string | undefined,
 			headers: auth.headers as Record<string, string> | undefined,
 			env: auth.env as Record<string, string> | undefined,
-			baseUrl: auth.baseUrl as string | undefined,
+			usageModelSelection,
 		};
 	}
 
@@ -283,48 +344,72 @@ export class Runtime {
 		return recovered;
 	}
 
-	launchConsolidationTask(ctx: LaunchCtx, work: () => Promise<void>): Promise<void> {
-		this.consolidationInFlight = true;
-		this.consolidationPhase = undefined;
-		this.lastObserverError = undefined;
-		this.lastReflectorError = undefined;
-		this.lastDropperError = undefined;
-		const promise = this.launchTrackedTask(ctx, "consolidation", work, () => {
-			this.consolidationInFlight = false;
-			this.consolidationPhase = undefined;
-			if (this.consolidationPromise === promise) this.consolidationPromise = null;
-		});
-		this.consolidationPromise = promise;
-		return promise;
+	beginProactiveCompaction(sessionId: string, sourceFrontierId: string): symbol | undefined {
+		if (this.compactInFlight) return undefined;
+		const owner = Symbol("proactive-compaction");
+		this.compactInFlight = true;
+		this.proactiveCompactionOwner = owner;
+		this.proactiveCompactionSessionId = sessionId;
+		this.proactiveCompactionSourceFrontierId = sourceFrontierId;
+		return owner;
 	}
 
-	recordConsolidationStageError(ctx: LaunchCtx, phase: ConsolidationPhase, error: unknown): string {
-		const message = error instanceof Error ? error.message : String(error);
-		if (phase === "observer") this.lastObserverError = message;
-		if (phase === "reflector") this.lastReflectorError = message;
-		if (phase === "dropper") this.lastDropperError = message;
-		if (ctx.hasUI && ctx.ui) ctx.ui.notify(`Observational memory: ${phase} failed: ${message}`, "warning");
-		return message;
+	isProactiveCompactionOwner(owner: symbol): boolean {
+		return this.compactInFlight && this.proactiveCompactionOwner === owner;
 	}
 
-	private launchTrackedTask(
-		ctx: LaunchCtx,
-		label: string,
-		work: () => Promise<void>,
-		onFinally: (error: string | undefined) => void,
-	): Promise<void> {
-		const hasUI = ctx.hasUI;
-		const ui = ctx.ui;
-		return (async () => {
-			let errorMessage: string | undefined;
-			try {
-				await work();
-			} catch (error) {
-				errorMessage = error instanceof Error ? error.message : String(error);
-				if (hasUI && ui) ui.notify(`Observational memory: ${label} failed: ${errorMessage}`, "warning");
-			} finally {
-				onFinally(errorMessage);
-			}
-		})();
+	prepareProactiveCompactionAttempt(owner: symbol, priorEntryIds: string[], priorCompactionId?: string): boolean {
+		if (!this.isProactiveCompactionOwner(owner) || !this.proactiveCompactionSessionId) return false;
+		this.proactiveCompactionAttempt = {
+			owner,
+			generation: this.memory.generation,
+			sessionId: this.proactiveCompactionSessionId,
+			sessionFile: this.memory.sessionFile,
+			priorEntryIds: new Set(priorEntryIds),
+			priorCompactionId,
+			decisionAmbiguous: false,
+		};
+		return true;
 	}
+
+	recordProactiveCompactionDecision(owner: symbol, decision: ProactiveCompactionDecision): void {
+		const attempt = this.proactiveCompactionAttempt;
+		if (!attempt || attempt.owner !== owner || !this.isProactiveCompactionOwner(owner)) return;
+		if (attempt.decision) {
+			attempt.decision = undefined;
+			attempt.decisionAmbiguous = true;
+			return;
+		}
+		if (attempt.decisionAmbiguous) return;
+		attempt.decision = decision;
+	}
+
+	recordCurrentProactiveCompactionDecision(decision: ProactiveCompactionDecision): void {
+		const owner = this.proactiveCompactionOwner;
+		if (owner) this.recordProactiveCompactionDecision(owner, decision);
+	}
+
+	invalidateCurrentProactiveCompactionDecision(): void {
+		const attempt = this.proactiveCompactionAttempt;
+		if (!attempt || !this.isProactiveCompactionOwner(attempt.owner)) return;
+		attempt.decision = undefined;
+		attempt.decisionAmbiguous = true;
+	}
+
+	finishProactiveCompaction(owner: symbol, successful = false): boolean {
+		if (!this.isProactiveCompactionOwner(owner)) return false;
+		if (successful && this.proactiveCompactionSessionId && this.proactiveCompactionSourceFrontierId) {
+			this.lastSuccessfulProactiveCompaction = {
+				sessionId: this.proactiveCompactionSessionId,
+				sourceFrontierId: this.proactiveCompactionSourceFrontierId,
+			};
+		}
+		this.compactInFlight = false;
+		if (this.proactiveCompactionAttempt?.owner === owner) this.proactiveCompactionAttempt = undefined;
+		this.proactiveCompactionOwner = undefined;
+		this.proactiveCompactionSessionId = undefined;
+		this.proactiveCompactionSourceFrontierId = undefined;
+		return true;
+	}
+
 }

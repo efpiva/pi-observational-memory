@@ -97,6 +97,14 @@ describe("session-ledger V3 folding", () => {
 		expect(folded.activeObservations).toEqual([]);
 	});
 
+	it("ignores reflection coverage receipts as memory content", () => {
+		const entries = [
+			textCustomMessage("raw-1", "aaaa"),
+			{ type: "custom", id: "receipt", parentId: null, timestamp: "2026-05-02T10:00:00.000Z", customType: "om.reflection.coverage", data: { version: 1, observationEntryId: "batch-1", coversUpToId: "raw-1" } },
+		];
+		expect(foldLedger(entries)).toMatchObject({ observations: [], activeObservations: [], reflections: [] });
+	});
+
 	it("folds only the branch path supplied by the caller", () => {
 		const mainObs = observation("aaaa00000000", { sourceEntryIds: ["raw-main"] });
 		const forkObs = observation("bbbb00000000", { sourceEntryIds: ["raw-fork"] });

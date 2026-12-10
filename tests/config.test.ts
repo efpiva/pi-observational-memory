@@ -46,6 +46,7 @@ describe("V3 config", () => {
 			agentMaxTurns: 16,
 			agentMaxTokens: 32000,
 			showWorkerNotifications: true,
+			showStatusBar: false,
 			passive: false,
 			debugLog: false,
 		});
@@ -89,6 +90,25 @@ describe("V3 config", () => {
 			passive: true,
 			debugLog: true,
 		});
+	});
+
+	it.each([
+		[undefined, undefined, false],
+		[true, undefined, true],
+		[false, undefined, false],
+		[true, false, false],
+		[false, true, true],
+		[true, "false", true],
+		[undefined, "true", false],
+	])("resolves showStatusBar global=%s project=%s to %s", (global, project, expected) => {
+		writeJson(join(agentDir, "settings.json"), {
+			"observational-memory": { showStatusBar: global },
+		});
+		writeJson(join(cwd, ".pi", "settings.json"), {
+			"observational-memory": { showStatusBar: project },
+		});
+
+		expect(loadConfig(cwd, {}).showStatusBar).toBe(expected);
 	});
 
 	it("accepts max as a valid model thinking level", () => {

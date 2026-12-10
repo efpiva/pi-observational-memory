@@ -9,16 +9,11 @@ import {
 	type Observation,
 	type Reflection,
 } from "./types.js";
+import { entryIndexById, isSourceEntry } from "./progress.js";
 
 export type Projection = {
 	observations: Observation[];
 	reflections: Reflection[];
-};
-
-export type ProjectionDiff = {
-	observationsOnlyInFull: Observation[];
-	reflectionsOnlyInFull: Reflection[];
-	droppedOnlyInFull: Observation[];
 };
 
 export type CompactionProjectionConfig = {
@@ -40,12 +35,6 @@ type ProjectionFoldOptions = {
 	reflectionsBoundary: ProjectionBoundary;
 	dropsBoundary: ProjectionBoundary;
 };
-
-function entryIndexById(entries: Entry[]): Map<string, number> {
-	const indexes = new Map<string, number>();
-	for (let i = 0; i < entries.length; i++) indexes.set(entries[i].id, i);
-	return indexes;
-}
 
 function entryBoundary(entryId: string): ProjectionBoundary {
 	return { kind: "entry", entryId };
@@ -170,6 +159,75 @@ export function latestFullFoldBoundaryId(entries: Entry[]): string | undefined {
 	return undefined;
 }
 
+type CanonicalCompactionObservations = {
+	unsafe: boolean;
+	ordered: Array<{ observation: Observation; covered: boolean; mandatory: boolean }>;
+};
+
+function canonicalCompactionObservations(
+	entries: Entry[],
+	firstKeptEntryId: string,
+): CanonicalCompactionObservations {
+	const indexes = entryIndexById(entries);
+	const cutIndex = indexes.get(firstKeptEntryId);
+	if (cutIndex === undefined) return { unsafe: true, ordered: [] };
+	const seen = new Set<string>();
+	const ordered: CanonicalCompactionObservations["ordered"] = [];
+	let unsafe = false;
+
+	for (let recordIndex = 0; recordIndex < entries.length; recordIndex++) {
+		const entry = entries[recordIndex];
+		if (!isObservationsRecordedEntry(entry)) continue;
+		const watermarkIndex = indexes.get(entry.data.coversUpToId);
+		for (const observation of entry.data.observations) {
+			if (seen.has(observation.id)) continue;
+			seen.add(observation.id);
+			if (
+				watermarkIndex === undefined
+				|| watermarkIndex >= recordIndex
+				|| !isSourceEntry(entries[watermarkIndex])
+			) {
+				unsafe = true;
+				ordered.push({ observation, covered: false, mandatory: false });
+				continue;
+			}
+
+			const covered = watermarkIndex <= cutIndex;
+			if (covered) {
+				ordered.push({ observation, covered: true, mandatory: false });
+				continue;
+			}
+
+			let mandatory = false;
+			for (const sourceEntryId of observation.sourceEntryIds) {
+				const sourceIndex = indexes.get(sourceEntryId);
+				if (
+					sourceIndex === undefined
+					|| sourceIndex >= recordIndex
+					|| sourceIndex > watermarkIndex
+					|| !isSourceEntry(entries[sourceIndex])
+				) {
+					unsafe = true;
+					continue;
+				}
+				if (sourceIndex < cutIndex) mandatory = true;
+			}
+			ordered.push({ observation, covered: false, mandatory });
+		}
+	}
+	return { unsafe, ordered };
+}
+
+function selectCompactionObservations(
+	base: Observation[],
+	canonical: CanonicalCompactionObservations,
+): Observation[] {
+	const baseIds = new Set(base.map((observation) => observation.id));
+	return canonical.ordered
+		.filter(({ observation, covered, mandatory }) => mandatory || (covered && baseIds.has(observation.id)))
+		.map(({ observation }) => observation);
+}
+
 export function buildCompactionProjection(
 	entries: Entry[],
 	firstKeptEntryId: string,
@@ -182,14 +240,20 @@ export function buildCompactionProjection(
 		reflectionsBoundary: maintenanceBoundary,
 		dropsBoundary: maintenanceBoundary,
 	});
-	const observationTokens = normalProjection.observations.reduce(
+	const canonical = canonicalCompactionObservations(entries, firstKeptEntryId);
+	const normalObservations = selectCompactionObservations(normalProjection.observations, canonical);
+	const observationTokens = normalObservations.reduce(
 		(total, observation) => total + observation.tokenCount,
 		0,
 	);
 	const fullFold = observationTokens >= config.observationsPoolMaxTokens;
-	const projection = fullFold
+	const baseProjection = fullFold
 		? fullProjection(entries, firstKeptEntryId)
 		: normalProjection;
+	const projection = {
+		...baseProjection,
+		observations: selectCompactionObservations(baseProjection.observations, canonical),
+	};
 
 	const details: MemoryDetails = {
 		type: OM_FOLDED,
@@ -207,14 +271,28 @@ export function buildCompactionProjection(
 	};
 }
 
-export function diffProjection(visible: Projection, full: Projection): ProjectionDiff {
-	const visibleObservationIds = new Set(visible.observations.map((observation) => observation.id));
-	const fullObservationIds = new Set(full.observations.map((observation) => observation.id));
-	const visibleReflectionIds = new Set(visible.reflections.map((reflection) => reflection.id));
-
-	return {
-		observationsOnlyInFull: full.observations.filter((observation) => !visibleObservationIds.has(observation.id)),
-		reflectionsOnlyInFull: full.reflections.filter((reflection) => !visibleReflectionIds.has(reflection.id)),
-		droppedOnlyInFull: visible.observations.filter((observation) => !fullObservationIds.has(observation.id)),
-	};
+/**
+ * Verifies that the concrete compaction output preserves every canonical
+ * crossing observation needed for source strictly before the immutable cut.
+ */
+export function projectionOmitsCrossingDiscardedObservations(
+	entries: Entry[],
+	firstKeptEntryId: string,
+	projection: Pick<Projection, "observations"> & { details?: MemoryDetails },
+): boolean {
+	const canonical = canonicalCompactionObservations(entries, firstKeptEntryId);
+	if (canonical.unsafe) return true;
+	const projectedById = new Map<string, Observation>();
+	for (const observation of projection.observations) {
+		if (projectedById.has(observation.id)) return true;
+		projectedById.set(observation.id, observation);
+	}
+	for (const { observation, mandatory } of canonical.ordered) {
+		if (!mandatory) continue;
+		if (JSON.stringify(projectedById.get(observation.id)) !== JSON.stringify(observation)) return true;
+	}
+	if (projection.details && JSON.stringify(projection.details.observations) !== JSON.stringify(projection.observations)) {
+		return true;
+	}
+	return false;
 }

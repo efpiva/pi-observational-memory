@@ -1,11 +1,56 @@
-import type { AssistantMessageEventStream, Context, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
+import type { AssistantMessage, AssistantMessageEventStream, Context, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { streamSimple as compatStreamSimple } from "@earendil-works/pi-ai/compat";
+import type { UsageAttempt } from "../usage-log.js";
 
 export type WorkerStreamSimple = (
 	model: Model<any>,
 	context: Context,
 	options?: SimpleStreamOptions,
 ) => AssistantMessageEventStream;
+
+/**
+ * Records a selected worker stream's final response before exposing it to the
+ * caller. The proxy remains the sole consumer of the underlying stream.
+ */
+export function withWorkerUsage(selected: WorkerStreamSimple, usage?: UsageAttempt): WorkerStreamSimple {
+	if (!usage) return selected;
+	return (model, context, options) => {
+		let complete: (message: AssistantMessage) => void = () => {};
+		try {
+			complete = usage.beginRequest(model, options);
+		} catch {
+			// Custom recorders must not prevent the provider request.
+		}
+
+		const inner = selected(model, context, options);
+		let recordedResult: Promise<AssistantMessage> | undefined;
+		const observedResult = () => recordedResult ??= Promise.resolve()
+			.then(() => inner.result())
+			.then((message) => {
+				try {
+					complete(message);
+				} catch {
+					// Recorder failures cannot alter the provider result.
+				}
+				return message;
+			});
+		const iterator = async function* () {
+			for await (const event of inner) {
+				if (event.type === "done" || event.type === "error") await observedResult();
+				yield event;
+			}
+		};
+
+		return new Proxy(inner, {
+			get(target, property) {
+				if (property === "result") return observedResult;
+				if (property === Symbol.asyncIterator) return iterator;
+				const value = Reflect.get(target, property, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		}) as AssistantMessageEventStream;
+	};
+}
 
 /**
  * Duck-typed subset of Pi's extension ModelRegistry.

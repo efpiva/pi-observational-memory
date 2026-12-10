@@ -5,7 +5,8 @@ import type { Static } from "typebox";
 import { debugLog } from "../../debug-log.js";
 import { AGENT_LOOP_MAX_TOKENS, boundedMaxTokens } from "../../model-budget.js";
 import { logAgentStreamError } from "../stream-errors.js";
-import { resolveWorkerStreamSimple, type StreamableModelRegistry, type WorkerStreamSimple } from "../worker-stream.js";
+import { resolveWorkerStreamSimple, type StreamableModelRegistry, type WorkerStreamSimple, withWorkerUsage } from "../worker-stream.js";
+import type { UsageAttempt } from "../../usage-log.js";
 import { reflectionToSummaryLine, type Observation, type Reflection } from "../../session-ledger/index.js";
 import { DROPPER_SYSTEM } from "./prompts.js";
 import {
@@ -53,6 +54,7 @@ interface RunDropperArgs {
 	thinkingLevel?: ModelThinkingLevel;
 	modelRegistry?: StreamableModelRegistry;
 	streamSimple?: WorkerStreamSimple;
+	usage?: UsageAttempt;
 }
 
 const RELEVANCE_DROP_RANK: Record<Observation["relevance"], number> = {
@@ -78,24 +80,6 @@ function relevanceCounts(observations: readonly Observation[]): Record<Observati
 		counts[observation.relevance]++;
 		return counts;
 	}, { low: 0, medium: 0, high: 0, critical: 0 });
-}
-
-export function normalizeDropObservationIds(
-	ids: readonly string[] | undefined,
-	observations: readonly Observation[],
-): string[] | undefined {
-	if (!ids || ids.length === 0) return undefined;
-	const allowed = new Map(observations.map((observation) => [observation.id, observation]));
-	const result: string[] = [];
-	const seen = new Set<string>();
-	for (const id of ids) {
-		const observation = allowed.get(id);
-		if (!observation) continue;
-		if (seen.has(id)) continue;
-		seen.add(id);
-		result.push(id);
-	}
-	return result.length > 0 ? result : undefined;
 }
 
 function timestampRank(timestamp: string): number {
@@ -244,6 +228,7 @@ export async function runDropper(args: RunDropperArgs): Promise<string[] | undef
 	const thinkingLevel = args.thinkingLevel ?? "low";
 	const effectiveMaxTurns = args.maxTurns && args.maxTurns > 0 ? args.maxTurns : undefined;
 	let turnCount = 0;
+	let turnLimitReached = false;
 	const config: AgentLoopConfig = {
 		model,
 		apiKey,
@@ -253,7 +238,11 @@ export async function runDropper(args: RunDropperArgs): Promise<string[] | undef
 		convertToLlm: (msgs) => msgs as Message[],
 		toolExecution: "sequential",
 		...(reasoning && thinkingLevel !== "off" ? { reasoning: thinkingLevel } : {}),
-		...(effectiveMaxTurns !== undefined ? { shouldStopAfterTurn: () => ++turnCount >= effectiveMaxTurns } : {}),
+		...(effectiveMaxTurns !== undefined ? { shouldStopAfterTurn: () => {
+			turnCount++;
+			turnLimitReached = turnCount >= effectiveMaxTurns;
+			return turnLimitReached;
+		} } : {}),
 	};
 
 	const loop = args.agentLoop ?? agentLoop;
@@ -262,13 +251,37 @@ export async function runDropper(args: RunDropperArgs): Promise<string[] | undef
 		context,
 		config,
 		signal,
-		resolveWorkerStreamSimple(model, args.modelRegistry, args.streamSimple),
+		withWorkerUsage(resolveWorkerStreamSimple(model, args.modelRegistry, args.streamSimple), args.usage),
 	);
+	let terminal: { stopReason: string; errorMessage?: string } | undefined;
+	let toolExecutionFailed = false;
+	let latestStopReason: string | undefined;
 	for await (const event of stream) {
 		// Tool execution collects candidate ids.
 		logAgentStreamError("dropper", event);
+		const agentEvent = event as {
+			type?: string;
+			isError?: boolean;
+			message?: { role?: string; stopReason?: string; errorMessage?: string };
+		};
+		if (agentEvent.type === "tool_execution_end" && agentEvent.isError) toolExecutionFailed = true;
+		const message = agentEvent.message;
+		if (message?.role === "assistant" && typeof message.stopReason === "string") {
+			latestStopReason = message.stopReason;
+			if (!terminal && (message.stopReason === "error" || message.stopReason === "aborted" || message.stopReason === "length")) {
+				terminal = {
+					stopReason: message.stopReason,
+					errorMessage: message.errorMessage?.replace(/[\u0000-\u001f\u007f]+/g, " ").slice(0, 512),
+				};
+			}
+		}
 	}
 	await stream.result();
+	if (terminal || signal?.aborted || (turnLimitReached && latestStopReason === "toolUse")) {
+		const stopReason = terminal?.stopReason ?? (signal?.aborted ? "aborted" : latestStopReason ?? "turn-exhausted");
+		throw new Error(`dropper stream ended with stopReason "${stopReason}"${terminal?.errorMessage ? `: ${terminal.errorMessage}` : ""}`);
+	}
+	if (toolExecutionFailed) throw new Error("dropper tool execution failed; no candidates were published");
 	const droppedIds = selectDropCandidates(proposedDropIds, observations, maxDropsAllowed, reflections);
 	const reason = droppedIds.length > 0
 		? "selected_nonempty"

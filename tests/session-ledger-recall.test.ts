@@ -180,6 +180,14 @@ describe("session-ledger recall", () => {
 		expect(result.observations).toEqual([]);
 	});
 
+	it("does not expose reflection coverage receipts through recall", () => {
+		const entries: Entry[] = [
+			sourceEntry("src-1"),
+			{ type: "custom", id: "receipt", customType: "om.reflection.coverage", data: { version: 1, observationEntryId: "batch-1", coversUpToId: "src-1" } },
+		];
+		expect(recallMemorySources(entries, "receipt").status).toBe("not_found");
+	});
+
 	it("returns not_found for unknown ids", () => {
 		const entries = [
 			sourceEntry("src-1"),

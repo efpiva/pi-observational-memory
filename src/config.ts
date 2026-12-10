@@ -55,6 +55,7 @@ export interface Config {
 	agentMaxTokens: number;
 	model?: ConfiguredModel;
 	showWorkerNotifications: boolean;
+	showStatusBar: boolean;
 	passive: boolean;
 	debugLog: boolean;
 }
@@ -70,6 +71,7 @@ export const DEFAULTS: Config = {
 	agentMaxTurns: 16,
 	agentMaxTokens: 32_000,
 	showWorkerNotifications: true,
+	showStatusBar: false,
 	passive: false,
 	debugLog: false,
 };
@@ -210,6 +212,7 @@ function normalizeSettingsConfig(value: Record<string, unknown>): Partial<Config
 	const ratio = validRatioOrUndefined(value.compactAfterTokensRatio);
 	if (ratio !== undefined) normalized.compactAfterTokensRatio = ratio;
 	if (typeof value.showWorkerNotifications === "boolean") normalized.showWorkerNotifications = value.showWorkerNotifications;
+	if (typeof value.showStatusBar === "boolean") normalized.showStatusBar = value.showStatusBar;
 	if (typeof value.passive === "boolean") normalized.passive = value.passive;
 	if (typeof value.debugLog === "boolean") normalized.debugLog = value.debugLog;
 	const model = normalizeModel(value.model);

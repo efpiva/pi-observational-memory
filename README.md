@@ -2,7 +2,9 @@
 > **V3 update notice:** this extension now uses the new V3 memory model. If you used V2, update your `observational-memory` settings before running this version. V3 does **not** read the old V2 settings or memory format, and you should start a new clean Pi session after upgrading. See [Migrating from V2](#migrating-from-v2).
 
 > [!NOTE]
-> The `master` branch is the active development branch and may include unreleased or unstable changes. For stable versions, install the published npm package with `pi install npm:pi-observational-memory`.
+> The `master` branch is the active development branch and may include unreleased or unstable changes. For stable upstream versions, install the published npm package with `pi install npm:pi-observational-memory`.
+>
+> This fork's first public continuous release is `3.1.3-continuous.4`, identified by an annotated Git tag. It is not published to npm. See [fork release history](#fork-release-history).
 
 # pi-observational-memory
 
@@ -87,7 +89,7 @@ Examples:
 * the project prefers minimal abstractions over framework-heavy patterns
 * the branch is about improving long-session agent memory
 
-Reflections help the agent stay oriented over time. The reflector treats coverage as stewardship: every active observation it reviews includes a `none`, `partial`, or `strong` coverage tier, but those tiers are review context rather than quotas. When the reflector emits a durable reflection, its support ids should cover all and only the observations whose durable meaning is actually preserved, because those ids later become dropper coverage evidence.
+Reflections help the agent stay oriented over time. The reflector treats coverage as stewardship: every active observation it reviews includes a `none`, `partial`, or `strong` coverage tier, but those tiers are review context rather than quotas. When the reflector emits a durable reflection, its support ids should cover all and only the observations whose durable meaning is actually preserved, because those ids later become dropper coverage evidence. Before recording each intended batch, the reflector can preflight exact support-ID membership against the active observation list; the authoritative recorder still validates the actual submitted IDs and content independently. See [reflector citation preflight](docs/reflector-source-validation.md).
 
 Together, observations and reflections let Pi carry the important parts of the session forward without depending on fragile summary chains.
 
@@ -175,19 +177,36 @@ This extension is especially useful when the session contains decisions that sho
 
 Requires Pi 0.81.0 or newer. Proactive compaction uses the `agent_settled` lifecycle event introduced in that release.
 
+Install this fork's tagged release:
+
 ```bash
-pi install npm:pi-observational-memory
+pi install git:github.com/efpiva/pi-observational-memory@3.1.3-continuous.4
 ```
 
-Or install from GitHub/local development:
+For a reproducible local snapshot, follow the archive procedure below and install the extracted package directory. The unversioned npm package is maintained by [upstream](https://github.com/elpapi42/pi-observational-memory), not this continuous fork:
 
 ```bash
-pi install git:github.com/elpapi42/pi-observational-memory
-# or, from a local checkout:
+pi install npm:pi-observational-memory
+# Local development only (mutable checkout):
 pi install /absolute/path/to/pi-observational-memory
 ```
 
 Pi loads the extension from `src/index.ts` through the package `pi.extensions` entry.
+
+## Fork release history
+
+Install a frozen extracted package directory, not a mutable checkout, when you need a reproducible local build.
+
+| Version | Distribution | Scope |
+| --- | --- | --- |
+| `3.1.3-continuous.4` | Public Git branch and annotated tag; not npm | Curated continuous-memory source snapshot with the below-editor status widget off by default and persistent `showStatusBar` configuration. Local installation and host qualification are separate checks, not implied by the tag. |
+| `3.1.3-continuous.3` | Local-only validation release | Source coverage markers for empty successful assistant responses. |
+| `3.1.3-continuous.2` | Local-only validation release | Best-effort Pi-normalized worker-response usage logging, independent of memory acceptance. |
+| `3.1.3-continuous.1` | Local-only validation release | Continuous observation and maintenance, provenance-safe folds, visible pause and explicit-disable recovery. |
+
+Versions `.1` through `.3` are not public GitHub tags or npm versions and are not ancestors of the curated `.4` snapshot. Their previous validation does not qualify `.4`.
+
+To prepare another local release: update the package version and this table, commit the release record, create an annotated tag with the same version, export that exact tag with `git archive` into a clean directory, and run `npm pack --ignore-scripts` there. Verify the archive inventory and file bytes against the tag, then install the extracted package path. Keep the installed archive immutable and retain the previous installation for rollback. A Git tag is not an npm publication.
 
 ---
 
@@ -286,6 +305,7 @@ on the `Next compaction` line regardless of mode.
 | `agentMaxTurns`             | `16`          | Shared turn cap for background memory-agent loops.                                                |
 | `agentMaxTokens`            | `32000`       | Maximum output tokens requested for memory-agent loops (observer/reflector/dropper), clamped to the model's own `maxTokens` when available. Lower it for local servers with a modest context window, e.g. `8192`. |
 | `model`                     | session model | Optional memory-worker model override: `{ provider, id, thinking }`.                              |
+| `showStatusBar`             | `false`       | Starts the below-editor `om` widget visible when `true`. `/om:status-bar` toggles it for the current runtime only. |
 | `showWorkerNotifications`   | `true`        | Shows routine observer, reflector, and dropper progress notifications. Warnings and errors are unaffected. |
 | `passive`                   | `false`       | Disables proactive background observation, reflection, maintenance, and auto-compaction triggers. |
 | `debugLog`                  | `false`       | Writes opt-in per-session extension debug events to Pi's agent directory.                         |
@@ -302,15 +322,25 @@ Valid `model.thinking` values are:
 
 If no `model` is configured, memory workers use the session model, including custom `pi.registerProvider` APIs such as `cursor-sdk`. You do not need a second built-in provider (OpenAI, OpenRouter, …) for observational memory to run. Set `model` only when you want cheaper or faster workers than the coding agent.
 
+The below-editor `om` widget is hidden by default. To show it at startup, set `"showStatusBar": true` under `"observational-memory"` in `~/.pi/agent/settings.json` or `<project>/.pi/settings.json`, then restart Pi or reload the extension. Project settings override global settings, including an explicit `false`. `/om:status-bar` toggles visibility for the current runtime without saving a setting or changing memory work.
+
 Set `showWorkerNotifications` to `false` to hide routine worker start and completion messages (including deliberate-empty observer info messages). Model fallback/unavailability, worker failures (including observer stream errors), compaction notifications, and explicit `/om:*` command output remain visible.
 
 `observationsPoolMaxTokens` and `observationsPoolTargetTokens` intentionally describe different pools. Max tokens control when compaction performs a full fold over visible memory. Target tokens control the folded active observation pool that the dropper maintains after successful reflection. If the target is omitted, it defaults to half of max.
 
 Dropper pruning balances age, relevance, and reflection coverage. Relevance is importance/resistance, not a permanent active-memory pin: `critical` observations require the strongest evidence but can be dropped when they are older and safely represented by reflections, superseded by newer memory, redundant, or obsolete. Dropper input annotates each active observation with deterministic coverage evidence: `none`, `partial`, or `strong`; coverage guides model judgment and is not an automatic drop rule. Dropping removes observations from active memory, not ledger history.
 
-When `debugLog` is enabled, debug events are written as local NDJSON files under Pi's agent directory. Normal sessions write to `observational-memory/debug/<session-id>.ndjson`; contexts without a session id fall back to `observational-memory/debug.ndjson`. Debug rows include `sessionId` and per-consolidation `runId`, so a session file can still be filtered to one observer/reflector/dropper run.
+When `debugLog` is enabled, debug events are written as local NDJSON files under Pi's agent directory. Normal sessions write to `observational-memory/debug/<session-id>.ndjson`; contexts without a session id fall back to `observational-memory/debug.ndjson`. Debug rows include `sessionId` and a captured worker `runId`.
 
 For details and tuning guidance, see [`docs/configuration.md`](docs/configuration.md).
+
+### Worker usage logs
+
+OM records Pi-normalized usage for every final observer, reflector, and dropper response, including tool turns and terminal error, abort, or length responses. Logging is always attached to real worker calls and is independent of `debugLog`.
+
+Rows are newline-delimited JSON at `observational-memory/usage/<run-id>.jsonl` beneath Pi's agent directory. They retain only allowlisted metadata and observed accounting: noncached input, output, cache read/write, optional reasoning and one-hour cache-write subsets, total tokens, and Pi-calculated cost. Reasoning is part of output and `cacheWrite1h` is part of cache write, so neither is added again. Provider completeness remains `unknown`, and Pi-calculated cost is not a provider invoice.
+
+There is no historical reconstruction, automatic retention cleanup, deletion coupling, setting, or command. Retain or remove logs manually. If an append fails, OM emits one bounded warning for that run and disables further appends to its file; the current response, later memory work, and compaction admission continue normally.
 
 ---
 
@@ -318,9 +348,13 @@ For details and tuning guidance, see [`docs/configuration.md`](docs/configuratio
 
 | Surface             | What it does                                                                                                                                    |
 | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| `/om:status`        | Shows memory counts, plain `+N` / `-N` visible/full drift suffixes, progress clocks, visible and active observation pool pressure, passive/in-flight state, and last worker errors. |
-| `/om:view`          | Shows current visible memory and attempts to copy the rendered memory text to the clipboard.                                                   |
-| `/om:view full`     | Shows the full current memory state for the branch and attempts to copy the rendered memory text to the clipboard.                             |
+| `/om:status`        | Shows OM policy state, held work, lane backlog/errors, pool pressure, compaction origin, and active versus published memory. |
+| `/om:disable`       | Disables OM and allows native compaction after native or retained work drains. |
+| `/om:enable`        | Re-enables OM after disabled work has settled. |
+| `/om:retry`         | Retries blocked OM memory coordination. |
+| `/om:status-bar`    | Toggles the Runtime-local `om` widget without changing jobs, settings, or ledger state. |
+| `/om:view`          | Shows the last published OM snapshot and attempts to copy its memory text. |
+| `/om:view full`     | Shows current active memory after drops and attempts to copy its memory text. |
 | `recall` agent tool | Recovers source evidence for a 12-character observation/reflection id on the current branch. It is not semantic search or a transcript browser. |
 
 `/om:view` copies only the rendered memory content. The success/failure line shown in Pi is not included in the clipboard text. If clipboard support is unavailable, the command still prints the memory view and shows a warning. Before the first V3 compaction, visible memory can be empty because nothing has been folded into `om.folded` details; use `/om:view full` to inspect recorded branch memory.
@@ -329,50 +363,23 @@ For details and tuning guidance, see [`docs/configuration.md`](docs/configuratio
 
 ## How it works in 60 seconds
 
-```mermaid
-flowchart TD
-    Turn[turn_end]
-    Observe[Capture observations]
-    Reflect[Distill reflections]
-    AgentSettled[agent_settled]
-    Trigger[auto-compaction trigger]
-    Compact[session_before_compact]
-    Summary[visible memory for Pi]
+One branch-local coordinator owns two lanes. The observer records source-backed events; maintenance reflects over a captured observation snapshot and may then prune under the existing policy. The lanes can overlap, but each has one owner.
 
-    Turn -->|observation due| Observe
-    Turn -->|reflection due| Reflect
-    AgentSettled -->|compactAfterTokens and idle| Trigger --> Compact --> Summary
-```
+Activity thresholds start batched work. Startup and idle settlement can start smaller tails; successful progress keeps the lane already started draining, and an observer that reaches the source tip can flush the remaining reflection tail. Failed or terminal work advances no durable progress.
 
-The high-level lifecycle:
-
-1. Pi session continues normally.
-2. The extension captures observations from the session as work happens.
-3. Durable reflections are distilled in the background.
-4. When compaction time arrives, Pi receives prepared memory quickly.
-5. The agent continues with a compact but useful view of the work so far.
-
-The important part: compaction does not need to rethink the whole session from scratch.
-
-The proactive compaction threshold counts estimated source-entry tokens after
-the latest compaction boundary. It includes source entries retained by
-`firstKeptEntryId` and newer source entries, while memory ledger entries and
-compaction metadata contribute zero. `/om:status` uses the same metric. Pi's
-own window-pressure compaction remains independent.
+While OM is enabled, manual, threshold, and overflow compaction use a deterministic OM summary only when durable coverage and the concrete projection safely represent Pi's prepared discard range. If that proof is incomplete or unavailable, Pi visibly pauses instead of silently using its native summarizer. A retained native request may wait for one verified persisted OM publication. Complete earlier context remains usable for active continuations because saved history, input, and tool results stay intact. Native compaction is available only after explicit `/om:disable` and settled retained work. See [Continuous memory](docs/continuous-memory.md) for the full contract.
 
 ---
 
 ## Current V3 behavior
 
-Current behavior:
-
-* **Observation-centered memory.** The extension records useful session observations while you work.
-* **Durable reflections.** The extension distills stable facts that help the agent stay oriented over time.
-* **Fast compaction.** When prepared V3 memory exists, `session_before_compact` renders it without calling a model or waiting for background workers. An empty V3 projection delegates to Pi's native summarizer instead of replacing prior context with an empty summary.
-* **Background memory work.** Observation and reflection work run from `turn_end` when their token clocks are due; dropper work runs only after successful reflection and prunes the folded active observation ledger toward `observationsPoolTargetTokens`.
-* **Source-backed recall.** Observations and reflections can be traced back through the `recall` tool.
-* **Visible/full views.** `/om:view` shows visible memory and `/om:view full` shows the full current memory state. Use `/om:status` for visible-vs-full drift and for the separate visible observation pool vs active observation pool.
-* **No V2 compatibility layer.** Old V2 settings and memory entries are ignored rather than migrated.
+* Continuous observation and reflection with durable branch-local progress.
+* Existing validator and recorder agent loops, including in-loop typo/schema correction.
+* Coverage-safe OM-only compaction with visible pause and explicit disable recovery.
+* Opt-in below-editor status widget with a runtime-local `/om:status-bar` toggle independent from jobs.
+* Clear last-published versus current-active views and exact-ID recall.
+* Existing semantic pruning, worker model/auth, and token limits unchanged.
+* No V2 compatibility layer.
 
 ---
 
@@ -445,6 +452,7 @@ V3 equivalent:
 
 ## More docs
 
+* [`docs/continuous-memory.md`](docs/continuous-memory.md) — concise continuous scheduling and safety contract.
 * [`docs/concepts.md`](docs/concepts.md) — vocabulary and V3 mental model.
 * [`docs/how-it-works.md`](docs/how-it-works.md) — lifecycle, memory shapes, projections, and recall flow.
 * [`docs/configuration.md`](docs/configuration.md) — all V3 settings and migration notes.

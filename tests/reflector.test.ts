@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
 	normalizeSupportingObservationIds,
 	observationToReflectorLine,
+	ReflectorRecordingContractError,
 	runReflector,
 	summarizeSupportIdCounts,
 } from "../src/agents/reflector/agent.js";
@@ -92,6 +93,12 @@ describe("V3 reflector agent", () => {
 		expect(systemPrompt).toContain("Your task is different from the observer");
 		expect(systemPrompt).toContain("User assertions are authoritative");
 		expect(systemPrompt).toContain("supportingObservationIds");
+		expect(systemPrompt).toContain("validate_supporting_observation_ids");
+		expect(systemPrompt).toContain("exact active-list membership only");
+		expect(systemPrompt).toContain("semantic support remains your responsibility");
+		expect(systemPrompt).toContain("validator never guesses, aliases, or corrects an ID");
+		expect(systemPrompt).toContain("authoritative check independently validates every actual submitted ID");
+		expect(systemPrompt).toContain("Reflection IDs remain code-computed");
 		expect(systemPrompt).toContain("coverage/provenance set");
 		expect(systemPrompt).toContain("Do not lightly reword existing reflections");
 		expect(systemPrompt).toContain("Reflections are scarce, expensive durable orientation anchors");
@@ -234,7 +241,7 @@ describe("V3 reflector agent", () => {
 			});
 		});
 
-		await expect(runReflector({ ...baseArgs, agentLoop: loop })).resolves.toBeUndefined();
+		await expect(runReflector({ ...baseArgs, agentLoop: loop })).rejects.toBeInstanceOf(ReflectorRecordingContractError);
 	});
 
 	it("dedupes proposals and skips existing reflection ids", async () => {

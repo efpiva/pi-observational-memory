@@ -1,16 +1,16 @@
 import { describe, expect, it } from "vitest";
 
 import {
-	earlierCoverageMarkerId,
 	entryIndexById,
 	isSourceEntry,
 	latestCoverageIndex,
-	latestCoverageMarkerId,
+	latestReflectionReviewIndex,
+	observedSourceTokensSinceReflectionReview,
+	observationCoverageThroughPreparedBoundary,
 	rawTokensAfterIndex,
-	rawTokensSinceDropCoverage,
+	reflectionBacklog,
 	rawTokensSinceLastCompaction,
 	rawTokensSinceObservationCoverage,
-	rawTokensSinceReflectionCoverage,
 } from "../src/session-ledger/index.js";
 import {
 	V3_OBSERVATIONS_DROPPED,
@@ -58,33 +58,9 @@ describe("session-ledger V3 progress helpers", () => {
 		expect(rawTokensAfterIndex(entries, 2)).toBe(3);
 	});
 
-	it("uses independent coverage clocks for observations, reflections, and drops", () => {
-		const entries = [
-			textCustomMessage("raw-1", "aaaa"),
-			observationsRecordedEntry("om-aaaaaaaaaaaa", { observations: [observation("aaaaaaaaaaaa")], coversUpToId: "raw-1" }),
-			textCustomMessage("raw-2", "bbbbbbbb"),
-			reflectionsRecordedEntry("om-eeeeeeeeeeee", { reflections: [reflection("eeeeeeeeeeee", ["aaaaaaaaaaaa"])], coversUpToId: "raw-2" }),
-			textCustomMessage("raw-3", "cccccccccccc"),
-			observationsDroppedEntry("om-drop-1", { observationIds: ["aaaaaaaaaaaa"], coversUpToId: "om-eeeeeeeeeeee" }),
-			textCustomMessage("raw-4", "dddddddddddddddd"),
-		];
 
-		expect(rawTokensSinceObservationCoverage(entries)).toBe(9); // raw-2 + raw-3 + raw-4
-		expect(rawTokensSinceReflectionCoverage(entries)).toBe(7); // raw-3 + raw-4
-		expect(rawTokensSinceDropCoverage(entries)).toBe(7); // covers ledger entry om-eeeeeeeeeeee, raw after it
-	});
 
-	it("lets coversUpToId point to a memory ledger entry", () => {
-		const entries = [
-			textCustomMessage("raw-1", "aaaa"),
-			reflectionsRecordedEntry("om-eeeeeeeeeeee", { reflections: [reflection("eeeeeeeeeeee", ["aaaaaaaaaaaa"])], coversUpToId: "raw-1" }),
-			observationsDroppedEntry("om-drop-1", { observationIds: ["aaaaaaaaaaaa"], coversUpToId: "om-eeeeeeeeeeee" }),
-			textCustomMessage("raw-2", "bbbbbbbb"),
-		];
 
-		expect(latestCoverageIndex(entries, V3_OBSERVATIONS_DROPPED)).toBe(1);
-		expect(rawTokensSinceDropCoverage(entries)).toBe(2);
-	});
 
 	it("chooses the max covered branch position, not merely latest ledger entry order", () => {
 		const entries = [
@@ -96,26 +72,32 @@ describe("session-ledger V3 progress helpers", () => {
 		];
 
 		expect(latestCoverageIndex(entries, V3_OBSERVATIONS_RECORDED)).toBe(1);
-		expect(latestCoverageMarkerId(entries, V3_OBSERVATIONS_RECORDED)).toBe("raw-2");
+		expect(entries[latestCoverageIndex(entries, V3_OBSERVATIONS_RECORDED)]?.id).toBe("raw-2");
 		expect(rawTokensSinceObservationCoverage(entries)).toBe(3);
 	});
 
-	it("returns latest inner coverage marker and earlier marker by branch index", () => {
+	it("accepts only the version-1 clean-empty observation coverage receipt", () => {
+		const receipt = (id: string, version: number, coversUpToId: string) => ({
+			type: "custom",
+			id,
+			parentId: null,
+			timestamp: "2026-05-02T10:00:00.000Z",
+			customType: "om.observation.coverage",
+			data: { version, coversUpToId },
+		});
 		const entries = [
 			textCustomMessage("raw-1", "aaaa"),
+			receipt("invalid-version", 2, "raw-1"),
 			textCustomMessage("raw-2", "bbbbbbbb"),
+			receipt("valid", 1, "raw-2"),
 			textCustomMessage("raw-3", "cccccccccccc"),
-			observationsRecordedEntry("om-obs", { observations: [observation("aaaaaaaaaaaa")], coversUpToId: "raw-3" }),
-			reflectionsRecordedEntry("om-ref", { reflections: [reflection("eeeeeeeeeeee", ["aaaaaaaaaaaa"])], coversUpToId: "raw-2" }),
 		];
 
-		expect(latestCoverageMarkerId(entries, V3_OBSERVATIONS_RECORDED)).toBe("raw-3");
-		expect(latestCoverageMarkerId(entries, V3_REFLECTIONS_RECORDED)).toBe("raw-2");
-		expect(earlierCoverageMarkerId(entries, "raw-3", "raw-2")).toBe("raw-2");
-		expect(earlierCoverageMarkerId(entries, "raw-1", undefined)).toBe("raw-1");
-		expect(earlierCoverageMarkerId(entries, "missing", "raw-2")).toBe("raw-2");
-		expect(earlierCoverageMarkerId(entries, "missing-a", "missing-b")).toBeUndefined();
+		expect(entries[latestCoverageIndex(entries, V3_OBSERVATIONS_RECORDED)]?.id).toBe("raw-2");
+		expect(rawTokensSinceObservationCoverage(entries)).toBe(3);
 	});
+
+
 
 	it("ignores invalid coverage markers and old V2 markers without throwing", () => {
 		const entries = [
@@ -128,6 +110,99 @@ describe("session-ledger V3 progress helpers", () => {
 		expect(() => rawTokensSinceObservationCoverage(entries)).not.toThrow();
 		expect(rawTokensSinceObservationCoverage(entries)).toBe(3);
 		expect(latestCoverageIndex(entries, V3_REFLECTIONS_RECORDED)).toBe(-1);
+	});
+
+	it("requires typed branch-local source-before-record evidence for prepared-cut coverage", () => {
+		const receipt = (id: string, coversUpToId: string) => ({
+			type: "custom", id, parentId: null, timestamp: "2026-05-02T10:00:00.000Z",
+			customType: "om.observation.coverage", data: { version: 1, coversUpToId },
+		});
+		const source = textCustomMessage("discarded", "D");
+		const kept = textCustomMessage("kept", "K");
+
+		expect(observationCoverageThroughPreparedBoundary([source, receipt("clean", "discarded"), kept] as any, "kept")).toMatchObject({ safe: true });
+		expect(observationCoverageThroughPreparedBoundary([source, kept, receipt("future-marker", "discarded")] as any, "kept")).toMatchObject({ safe: true });
+		expect(observationCoverageThroughPreparedBoundary([receipt("future", "discarded"), source, kept] as any, "kept")).toMatchObject({ safe: false, reason: "incomplete" });
+		expect(observationCoverageThroughPreparedBoundary([source, { ...receipt("non-source", "metadata") }, { type: "custom", id: "metadata", customType: "other", data: {} }, kept] as any, "kept")).toMatchObject({ safe: false, reason: "incomplete" });
+		expect(observationCoverageThroughPreparedBoundary([source, observationsRecordedEntry("future-batch", { observations: [observation("aaaaaaaaaaaa")], coversUpToId: "future" }), kept, textCustomMessage("future", "F")] as any, "kept")).toMatchObject({ safe: false, reason: "incomplete" });
+	});
+
+	it("tracks physical reflection review when observation batches share a source watermark", () => {
+		const obsA = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"] });
+		const obsB = observation("bbbbbbbbbbbb", { sourceEntryIds: ["raw-1"] });
+		const entries = [
+			textCustomMessage("raw-1", "aaaa"),
+			observationsRecordedEntry("batch-1", { observations: [obsA], coversUpToId: "raw-1" }),
+			reflectionsRecordedEntry("legacy-ref", { reflections: [reflection("eeeeeeeeeeee", [obsA.id])], coversUpToId: "raw-1" }),
+			observationsRecordedEntry("batch-2", { observations: [obsB], coversUpToId: "raw-1" }),
+		];
+
+		expect(latestReflectionReviewIndex(entries)).toBe(1);
+		expect(reflectionBacklog(entries)).toMatchObject({
+			observationEntryId: "batch-2",
+			coversUpToId: "raw-1",
+			pendingObservationIds: [obsB.id],
+			hasUnreviewedBatch: true,
+		});
+
+		entries.push({
+			type: "custom", id: "receipt", customType: "om.reflection.coverage",
+			data: { version: 1, observationEntryId: "batch-2", coversUpToId: "raw-1" },
+		});
+		expect(latestReflectionReviewIndex(entries)).toBe(3);
+		expect(reflectionBacklog(entries).pendingObservationIds).toEqual([]);
+		expect(reflectionBacklog(entries).hasUnreviewedBatch).toBe(false);
+	});
+
+	it("rejects dangling, non-observation, future, malformed, and source-inconsistent review targets", () => {
+		const obsA = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"] });
+		const base = [
+			textCustomMessage("raw-1", "aaaa"),
+			observationsRecordedEntry("batch-1", { observations: [obsA], coversUpToId: "raw-1" }),
+			textCustomMessage("raw-2", "bbbbbbbb"),
+		];
+		const receipt = (id: string, observationEntryId: string, coversUpToId: string, version = 1) => ({
+			type: "custom", id, customType: "om.reflection.coverage",
+			data: { version, observationEntryId, coversUpToId },
+		});
+
+		expect(latestReflectionReviewIndex([...base, receipt("dangling", "missing", "raw-1")])).toBe(-1);
+		expect(latestReflectionReviewIndex([...base, receipt("non-observation", "raw-1", "raw-1")])).toBe(-1);
+		expect(latestReflectionReviewIndex([receipt("future", "batch-1", "raw-1"), ...base])).toBe(-1);
+		expect(latestReflectionReviewIndex([...base, receipt("bad-version", "batch-1", "raw-1", 2)])).toBe(-1);
+		expect(latestReflectionReviewIndex([...base, receipt("future-source", "batch-1", "later"), textCustomMessage("later", "cccc")])).toBe(-1);
+		expect(latestReflectionReviewIndex([...base, receipt("behind-batch", "batch-1", "missing")])).toBe(-1);
+	});
+
+	it("derives pending active ids after the examined batch while retaining duplicate-only batch work", () => {
+		const obsA = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"] });
+		const obsB = observation("bbbbbbbbbbbb", { sourceEntryIds: ["raw-2"] });
+		const entries = [
+			textCustomMessage("raw-1", "aaaa"),
+			observationsRecordedEntry("batch-1", { observations: [obsA], coversUpToId: "raw-1" }),
+			{ type: "custom", id: "receipt-1", customType: "om.reflection.coverage", data: { version: 1, observationEntryId: "batch-1", coversUpToId: "raw-1" } },
+			textCustomMessage("raw-2", "bbbbbbbb"),
+			observationsRecordedEntry("batch-2", { observations: [obsA, obsB, obsB], coversUpToId: "raw-2" }),
+			observationsDroppedEntry("drop-b", { observationIds: [obsB.id], coversUpToId: "raw-2" }),
+		];
+		const backlog = reflectionBacklog(entries);
+		expect(backlog.pendingObservationIds).toEqual([]);
+		expect(backlog.activeObservations.map((item) => item.id)).toEqual([obsA.id]);
+		expect(backlog.hasUnreviewedBatch).toBe(true);
+	});
+
+	it("counts only successfully observed source growth after the examined source marker", () => {
+		const obsA = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"] });
+		const obsB = observation("bbbbbbbbbbbb", { sourceEntryIds: ["raw-2"] });
+		const entries = [
+			textCustomMessage("raw-1", "aaaa"),
+			observationsRecordedEntry("batch-1", { observations: [obsA], coversUpToId: "raw-1" }),
+			{ type: "custom", id: "receipt-1", customType: "om.reflection.coverage", data: { version: 1, observationEntryId: "batch-1", coversUpToId: "raw-1" } },
+			textCustomMessage("raw-2", "bbbbbbbb"),
+			observationsRecordedEntry("batch-2", { observations: [obsB], coversUpToId: "raw-2" }),
+			textCustomMessage("raw-unobserved", "cccccccccccc"),
+		];
+		expect(observedSourceTokensSinceReflectionReview(entries)).toBe(2);
 	});
 
 	it("counts raw tokens since the latest Pi compaction without throwing on old memory details", () => {

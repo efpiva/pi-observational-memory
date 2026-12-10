@@ -1,9 +1,15 @@
 import { estimateEntryTokens } from "../tokens.js";
+import { foldLedger } from "./fold.js";
 import {
-	OM_OBSERVATIONS_DROPPED,
+	isObservationCoverageEntry,
+	isObservationsRecordedEntry,
+	isReflectionCoverageEntry,
+	isReflectionsRecordedEntry,
 	OM_OBSERVATIONS_RECORDED,
 	OM_REFLECTIONS_RECORDED,
 	type Entry,
+	type Observation,
+	type Reflection,
 	type V3MemoryCustomType,
 } from "./types.js";
 
@@ -34,6 +40,7 @@ function isNonEmptyArray(value: unknown): value is unknown[] {
 }
 
 function isValidCoverageEntry(entry: Entry, customType: V3MemoryCustomType): entry is Entry & { data: { coversUpToId: string } } {
+	if (customType === OM_OBSERVATIONS_RECORDED && isObservationCoverageEntry(entry)) return true;
 	if (entry.type !== "custom" || entry.customType !== customType) return false;
 	if (!isObject(entry.data) || typeof entry.data.coversUpToId !== "string") return false;
 
@@ -56,36 +63,6 @@ export function latestCoverageIndex(entries: Entry[], customType: V3MemoryCustom
 	return latest;
 }
 
-export function latestCoverageMarkerId(entries: Entry[], customType: V3MemoryCustomType): string | undefined {
-	const idToIndex = entryIndexById(entries);
-	let latestIndex = -1;
-	let latestMarkerId: string | undefined;
-
-	for (const entry of entries) {
-		if (!isValidCoverageEntry(entry, customType)) continue;
-		const coveredIndex = idToIndex.get(entry.data.coversUpToId);
-		if (coveredIndex === undefined) continue;
-		if (coveredIndex > latestIndex) {
-			latestIndex = coveredIndex;
-			latestMarkerId = entry.data.coversUpToId;
-		}
-	}
-
-	return latestMarkerId;
-}
-
-export function earlierCoverageMarkerId(entries: Entry[], firstId: string | undefined, secondId: string | undefined): string | undefined {
-	if (!firstId) return secondId;
-	if (!secondId) return firstId;
-
-	const idToIndex = entryIndexById(entries);
-	const firstIndex = idToIndex.get(firstId);
-	const secondIndex = idToIndex.get(secondId);
-	if (firstIndex === undefined) return secondIndex === undefined ? undefined : secondId;
-	if (secondIndex === undefined) return firstId;
-	return firstIndex <= secondIndex ? firstId : secondId;
-}
-
 export function rawTokensAfterIndex(entries: Entry[], index: number): number {
 	let total = 0;
 	for (let i = Math.max(0, index + 1); i < entries.length; i++) {
@@ -102,12 +79,154 @@ export function rawTokensSinceObservationCoverage(entries: Entry[]): number {
 	return rawTokensSinceCoverage(entries, OM_OBSERVATIONS_RECORDED);
 }
 
-export function rawTokensSinceReflectionCoverage(entries: Entry[]): number {
-	return rawTokensSinceCoverage(entries, OM_REFLECTIONS_RECORDED);
+
+type ReflectionReview = {
+	observationIndex: number;
+	coversUpToIndex: number;
+};
+
+function validObservationBatchIndex(entries: Entry[], index: number, idToIndex: Map<string, number>): number | undefined {
+	const entry = entries[index];
+	if (!entry || !isObservationsRecordedEntry(entry)) return undefined;
+	const coverageIndex = idToIndex.get(entry.data.coversUpToId);
+	if (coverageIndex === undefined || coverageIndex >= index || !isSourceEntry(entries[coverageIndex])) return undefined;
+	return coverageIndex;
 }
 
-export function rawTokensSinceDropCoverage(entries: Entry[]): number {
-	return rawTokensSinceCoverage(entries, OM_OBSERVATIONS_DROPPED);
+function reflectionReview(entries: Entry[]): ReflectionReview | undefined {
+	const idToIndex = entryIndexById(entries);
+	let latest: ReflectionReview | undefined;
+
+	for (let recordIndex = 0; recordIndex < entries.length; recordIndex++) {
+		const entry = entries[recordIndex];
+		if (!isReflectionCoverageEntry(entry) && !isReflectionsRecordedEntry(entry)) continue;
+		const coversUpToIndex = idToIndex.get(entry.data.coversUpToId);
+		if (coversUpToIndex === undefined || coversUpToIndex >= recordIndex || !isSourceEntry(entries[coversUpToIndex])) continue;
+
+		let observationIndex = -1;
+		if (entry.data.observationEntryId !== undefined) {
+			const targetIndex = idToIndex.get(entry.data.observationEntryId);
+			if (targetIndex === undefined || targetIndex >= recordIndex) continue;
+			const targetCoverageIndex = validObservationBatchIndex(entries, targetIndex, idToIndex);
+			if (targetCoverageIndex === undefined || targetCoverageIndex > coversUpToIndex) continue;
+			observationIndex = targetIndex;
+		} else {
+			for (let candidate = 0; candidate < recordIndex; candidate++) {
+				const candidateCoverageIndex = validObservationBatchIndex(entries, candidate, idToIndex);
+				if (candidateCoverageIndex !== undefined && candidateCoverageIndex <= coversUpToIndex) observationIndex = candidate;
+			}
+		}
+
+		if (observationIndex >= 0 && (!latest || observationIndex > latest.observationIndex)) {
+			latest = { observationIndex, coversUpToIndex };
+		}
+	}
+	return latest;
+}
+
+function latestSuccessfulObservationCoverage(entries: Entry[]): { index: number; markerId: string } | undefined {
+	const idToIndex = entryIndexById(entries);
+	let latest: { index: number; markerId: string } | undefined;
+	for (let index = 0; index < entries.length; index++) {
+		const entry = entries[index];
+		if (!isObservationsRecordedEntry(entry) && !isObservationCoverageEntry(entry)) continue;
+		const coverageIndex = idToIndex.get(entry.data.coversUpToId);
+		if (coverageIndex === undefined || coverageIndex >= index || !isSourceEntry(entries[coverageIndex])) continue;
+		if (!latest || coverageIndex > latest.index) latest = { index: coverageIndex, markerId: entry.data.coversUpToId };
+	}
+	return latest;
+}
+
+/** Returns the physical index of the latest observation batch durably examined by reflection. */
+export function latestReflectionReviewIndex(entries: Entry[]): number {
+	return reflectionReview(entries)?.observationIndex ?? -1;
+}
+
+export type ReflectionBacklog = {
+	observationEntryId?: string;
+	coversUpToId?: string;
+	pendingObservationIds: string[];
+	activeObservations: Observation[];
+	reflections: Reflection[];
+	hasUnreviewedBatch: boolean;
+};
+
+export function reflectionBacklog(entries: Entry[]): ReflectionBacklog {
+	const idToIndex = entryIndexById(entries);
+	const examinedIndex = latestReflectionReviewIndex(entries);
+	const folded = foldLedger(entries);
+	const firstRecordIndex = new Map<string, number>();
+	let newestBatchIndex = -1;
+
+	for (let index = 0; index < entries.length; index++) {
+		const entry = entries[index];
+		if (!isObservationsRecordedEntry(entry)) continue;
+		if (validObservationBatchIndex(entries, index, idToIndex) === undefined) continue;
+		newestBatchIndex = index;
+		for (const observation of entry.data.observations) {
+			if (!firstRecordIndex.has(observation.id)) firstRecordIndex.set(observation.id, index);
+		}
+	}
+
+	const pendingObservationIds = folded.activeObservations
+		.filter((observation) => (firstRecordIndex.get(observation.id) ?? -1) > examinedIndex)
+		.map((observation) => observation.id);
+	const newestBatch = newestBatchIndex >= 0 ? entries[newestBatchIndex] : undefined;
+
+	return {
+		observationEntryId: newestBatch?.id,
+		coversUpToId: latestSuccessfulObservationCoverage(entries)?.markerId,
+		pendingObservationIds,
+		activeObservations: folded.activeObservations,
+		reflections: folded.reflections,
+		hasUnreviewedBatch: newestBatchIndex > examinedIndex,
+	};
+}
+
+/** Counts observed source growth only, excluding the unobserved raw tail. */
+export function observedSourceTokensSinceReflectionReview(entries: Entry[]): number {
+	const review = reflectionReview(entries);
+	const observedIndex = latestSuccessfulObservationCoverage(entries)?.index ?? -1;
+	if (observedIndex < 0) return 0;
+	const startIndex = review?.coversUpToIndex ?? -1;
+	if (observedIndex <= startIndex) return 0;
+	let total = 0;
+	for (let index = startIndex + 1; index <= observedIndex; index++) {
+		if (isSourceEntry(entries[index])) total += estimateEntryTokens(entries[index]);
+	}
+	return total;
+}
+
+export type PreparedDiscardCoverage =
+	| { safe: true; lastDiscardedSourceId?: string }
+	| { safe: false; reason: "missing-boundary" | "incomplete"; lastDiscardedSourceId?: string };
+
+/**
+ * Proves observation coverage for the exact source prefix Pi proposes to discard.
+ * The kept boundary itself is excluded. A missing boundary is unsafe because the
+ * proposed discarded range cannot be established.
+ */
+export function observationCoverageThroughPreparedBoundary(
+	entries: Entry[],
+	firstKeptEntryId: string | undefined,
+): PreparedDiscardCoverage {
+	const boundaryIndex = entryIndexForId(entries, firstKeptEntryId);
+	if (boundaryIndex < 0) return { safe: false, reason: "missing-boundary" };
+
+	let lastDiscardedSourceIndex = -1;
+	for (let index = boundaryIndex - 1; index >= 0; index--) {
+		if (isSourceEntry(entries[index])) {
+			lastDiscardedSourceIndex = index;
+			break;
+		}
+	}
+	if (lastDiscardedSourceIndex < 0) return { safe: true };
+
+	const lastDiscardedSourceId = entries[lastDiscardedSourceIndex].id;
+	if ((latestSuccessfulObservationCoverage(entries)?.index ?? -1) < lastDiscardedSourceIndex) {
+		return { safe: false, reason: "incomplete", lastDiscardedSourceId };
+	}
+	return { safe: true, lastDiscardedSourceId };
 }
 
 export function findLastCompactionIndex(entries: Entry[]): number {
@@ -117,105 +236,6 @@ export function findLastCompactionIndex(entries: Entry[]): number {
 	return -1;
 }
 
-// ==== Real (provider-reported) token accounting ====
-//
-// These helpers measure context growth from provider-reported usage for the
-// observation and reflection coverage clocks. Automatic compaction keeps its
-// separate raw source-entry clock because its setting counts ledger entries.
-
-type UsageLike = {
-	totalTokens?: number;
-	input?: number;
-	output?: number;
-	cacheRead?: number;
-	cacheWrite?: number;
-};
-
-export function contextTokensFromUsage(usage: unknown): number | undefined {
-	if (!usage || typeof usage !== "object") return undefined;
-	const u = usage as UsageLike;
-	const total = typeof u.totalTokens === "number" && Number.isFinite(u.totalTokens) && u.totalTokens > 0 ? u.totalTokens : undefined;
-	if (total !== undefined) return total;
-	const parts = [u.input, u.output, u.cacheRead, u.cacheWrite];
-	if (parts.every((p) => typeof p === "number" && Number.isFinite(p))) {
-		const sum = parts.reduce<number>((acc, p) => acc + (p ?? 0), 0);
-		return sum > 0 ? sum : undefined;
-	}
-	return undefined;
-}
-
-function validAssistantContextTokens(entry: Entry): number | undefined {
-	if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") return undefined;
-	const msg = entry.message as { role?: string; stopReason?: string; usage?: unknown };
-	if (msg.role !== "assistant" || msg.stopReason === "aborted" || msg.stopReason === "error") return undefined;
-	return contextTokensFromUsage(msg.usage);
-}
-
-/**
- * Real context tokens right after a compaction anchor.
- *
- * Only usage from an assistant that responded AFTER the compaction is a valid
- * post-compaction baseline: pi's own docs state the last assistant usage
- * before/at a compaction reflects the PRE-compaction context size. The usage
- * carried on the compaction entry itself is the summary-generation call's
- * usage (pre-compaction scale, a different LLM call), so it is deliberately
- * NOT used as a baseline.
- */
-export function realContextTokensAfterCompaction(entries: Entry[], compactionIdx: number): number | undefined {
-	for (let i = compactionIdx + 1; i < entries.length; i++) {
-		const t = validAssistantContextTokens(entries[i]);
-		if (t !== undefined) return t;
-	}
-	return undefined;
-}
-
-/**
- * Real context tokens at the time observation coverage ended: last valid
- * assistant usage at/before the covered entry. Returns undefined when no valid
- * usage exists (e.g. an error/abort storm) — callers must fall back to the
- * raw estimate rather than measuring from zero, which would otherwise read the
- * full context as "growth" and re-fire stages every turn.
- */
-export function realContextTokensAtCoverage(entries: Entry[], coverageIdx: number): number | undefined {
-	for (let i = coverageIdx; i >= 0; i--) {
-		const t = validAssistantContextTokens(entries[i]);
-		if (t !== undefined) return t;
-	}
-	return undefined;
-}
-
-/**
- * Real context growth since the most recent anchor (a compaction, or the given
- * coverage marker), measured from provider-reported usage.
- *
- * Returns undefined when the baseline cannot be measured reliably — no usage
- * at/after the anchor, or the current context is SMALLER than the baseline
- * (accounting basis changed, e.g. a mid-session model/provider switch that
- * counts usage differently). Callers must fall back to the raw estimate in
- * that case; clamping a stale baseline to 0 would starve the stage forever,
- * and measuring from zero would over-fire it.
- */
-export function realTokensSinceAnchor(
-	entries: Entry[],
-	customType: V3MemoryCustomType | undefined,
-	currentContextTokens: number,
-): number | undefined {
-	const coverageIdx = customType ? latestCoverageIndex(entries, customType) : -1;
-	const compactionIdx = findLastCompactionIndex(entries);
-	if (compactionIdx > coverageIdx) {
-		const baseline = realContextTokensAfterCompaction(entries, compactionIdx);
-		if (baseline === undefined) return undefined;
-		const delta = currentContextTokens - baseline;
-		return delta >= 0 ? delta : undefined;
-	}
-	if (coverageIdx >= 0) {
-		const baseline = realContextTokensAtCoverage(entries, coverageIdx);
-		if (baseline === undefined) return undefined;
-		const delta = currentContextTokens - baseline;
-		return delta >= 0 ? delta : undefined;
-	}
-	return Math.max(0, currentContextTokens);
-}
 
 export function rawTokensSinceLastCompaction(entries: Entry[]): number {
 	const compactionIndex = findLastCompactionIndex(entries);

@@ -5,9 +5,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ModelRegistry } from "@earendil-works/pi-coding-agent";
 
 import { DEFAULTS } from "../src/config.js";
+import { stopMemoryCoordinator } from "../src/coordinator.js";
 import { registerConsolidationTrigger } from "../src/hooks/consolidation-trigger.js";
 import { Runtime } from "../src/runtime.js";
-import { OM_OBSERVATIONS_RECORDED } from "../src/session-ledger/index.js";
+import { OM_OBSERVATIONS_RECORDED, OM_REFLECTION_COVERAGE } from "../src/session-ledger/index.js";
 import { textCustomMessage } from "./fixtures/session.js";
 
 /**
@@ -61,6 +62,29 @@ function toolUseStream(toolInput: unknown): string {
 	]);
 }
 
+function completionStream(): string {
+	return sse([
+		["message_start", {
+			type: "message_start",
+			message: {
+				id: "msg_e2e_done",
+				type: "message",
+				role: "assistant",
+				model: "om-e2e",
+				content: [],
+				stop_reason: null,
+				stop_sequence: null,
+				usage: { input_tokens: 12, output_tokens: 0 },
+			},
+		}],
+		["content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }],
+		["content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Observation coverage complete." } }],
+		["content_block_stop", { type: "content_block_stop", index: 0 }],
+		["message_delta", { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 4 } }],
+		["message_stop", { type: "message_stop" }],
+	]);
+}
+
 async function startMockAnthropic(requests: RecordedRequest[]): Promise<{ server: Server; baseUrl: string }> {
 	const server = createServer((req, res) => {
 		const chunks: Buffer[] = [];
@@ -69,14 +93,16 @@ async function startMockAnthropic(requests: RecordedRequest[]): Promise<{ server
 			const raw = Buffer.concat(chunks).toString("utf8");
 			requests.push({ headers: req.headers as Record<string, string | undefined>, body: raw ? JSON.parse(raw) : undefined });
 			res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
-			res.end(toolUseStream({
-				observations: [{
-					timestamp: "2026-05-02 10:30",
-					content: "User authenticated with an OAuth provider and asked for memory consolidation.",
-					relevance: "high",
-					sourceEntryIds: ["raw-1"],
-				}],
-			}));
+			res.end(requests.length === 1
+				? toolUseStream({
+					observations: [{
+						timestamp: "2026-05-02 10:30",
+						content: "User authenticated with an OAuth provider and asked for memory consolidation.",
+						relevance: "high",
+						sourceEntryIds: ["raw-1"],
+					}],
+				})
+				: completionStream());
 		});
 	});
 	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -107,8 +133,21 @@ function expiredOAuthModelRegistry(provider: string): any {
 }
 
 let activeServer: Server | undefined;
+const activeRuntimes = new Set<Runtime>();
+
+async function waitForCoordinatorIdle(runtime: Runtime, timeoutMs = 2_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		const memory = runtime.memory;
+		if (!memory.observer.owner && !memory.maintenance.owner && !memory.pumpScheduled && !memory.flushRequested) return;
+		await new Promise((resolve) => setTimeout(resolve, 5));
+	}
+	throw new Error("coordinator did not reach bounded idle settlement");
+}
 
 afterEach(async () => {
+	for (const runtime of activeRuntimes) stopMemoryCoordinator(runtime, "OAuth fixture teardown");
+	activeRuntimes.clear();
 	if (activeServer) await new Promise<void>((resolve) => activeServer!.close(() => resolve()));
 	activeServer = undefined;
 });
@@ -132,21 +171,24 @@ describe("OAuth provider end-to-end consolidation", () => {
 			maxTokens: 8_000,
 		};
 
-		const entries = [textCustomMessage("raw-1", "User: please remember that the OAuth login works.")];
+		const entries: any[] = [textCustomMessage("raw-1", "User: please remember that the OAuth login works.")];
 		const appended: Array<{ customType: string; data: any }> = [];
 		const notices: string[] = [];
 		const handlers: Record<string, ((event: unknown, ctx: any) => void) | undefined> = {};
 		const pi = {
 			on: vi.fn((eventName: string, cb: (event: unknown, ctx: any) => void) => { handlers[eventName] = cb; }),
 			appendEntry: vi.fn((customType: string, data: unknown) => {
+				const id = `appended-${appended.length + 1}`;
 				appended.push({ customType, data });
-				return `appended-${appended.length}`;
+				entries.push({ type: "custom", id, parentId: entries.at(-1)?.id ?? null, timestamp: new Date().toISOString(), customType, data });
+				return id;
 			}),
 		};
 
 		const runtime = new Runtime();
+		activeRuntimes.add(runtime);
 		runtime.configLoaded = true;
-		runtime.config = { ...DEFAULTS, observeAfterTokens: 1, reflectAfterTokens: 1_000_000, agentMaxTurns: 1 };
+		runtime.config = { ...DEFAULTS, observeAfterTokens: 1, reflectAfterTokens: 1_000_000, agentMaxTurns: 2 };
 
 		registerConsolidationTrigger(pi as any, runtime);
 
@@ -156,18 +198,29 @@ describe("OAuth provider end-to-end consolidation", () => {
 			ui: { notify: (message: string) => notices.push(message) },
 			model,
 			modelRegistry: oauthModelRegistry(),
-			sessionManager: { getBranch: () => entries },
+			isIdle: () => true,
+			compact: vi.fn(),
+			sessionManager: {
+				getBranch: () => entries,
+				getSessionId: () => "oauth-e2e-session",
+				getSessionFile: () => "/tmp/oauth-e2e-session.jsonl",
+			},
 		});
-		await runtime.consolidationPromise;
+		await waitForCoordinatorIdle(runtime);
 
-		// The observer really called the provider, authenticating with the OAuth header.
-		expect(requests).toHaveLength(1);
-		expect(requests[0].headers.authorization).toBe(OAUTH_TOKEN);
-		expect(requests[0].headers["x-api-key"]).toBeUndefined();
+		// Observer recording takes two requests; the deliberate clean reflection tail takes one.
+		expect(requests).toHaveLength(3);
+		for (const request of requests) {
+			expect(request.headers.authorization).toBe(OAUTH_TOKEN);
+			expect(request.headers["x-api-key"]).toBeUndefined();
+		}
 
 		// The observation reached the session ledger; nothing was skipped.
 		const recorded = appended.filter((entry) => entry.customType === OM_OBSERVATIONS_RECORDED);
+		const examined = appended.filter((entry) => entry.customType === OM_REFLECTION_COVERAGE);
 		expect(recorded).toHaveLength(1);
+		expect(examined).toHaveLength(1);
+		expect(examined[0].data.observationEntryId).toBe("appended-1");
 		expect(recorded[0].data.observations[0].content).toContain("OAuth provider");
 		expect(recorded[0].data.coversUpToId).toBe("raw-1");
 		expect(notices.filter((message) => message.includes("skipped"))).toEqual([]);
@@ -177,7 +230,7 @@ describe("OAuth provider end-to-end consolidation", () => {
 			"",
 			"── OAuth consolidation transcript ─────────────────────────────",
 			`resolved auth        : apiKey=<none> headers.Authorization=${OAUTH_TOKEN}`,
-			`provider request     : POST ${baseUrl}/v1/messages`,
+			`provider requests    : 3 x POST ${baseUrl}/v1/messages`,
 			`request authorization: ${requests[0].headers.authorization}`,
 			`request x-api-key    : ${requests[0].headers["x-api-key"] ?? "<none>"}`,
 			`ledger entry         : ${recorded[0].customType} coversUpToId=${recorded[0].data.coversUpToId}`,
@@ -199,6 +252,7 @@ describe("OAuth provider end-to-end consolidation", () => {
 		};
 
 		const runtime = new Runtime();
+		activeRuntimes.add(runtime);
 		runtime.configLoaded = true;
 		runtime.config = { ...DEFAULTS, observeAfterTokens: 1, reflectAfterTokens: 1_000_000, agentMaxTurns: 1 };
 
@@ -209,9 +263,12 @@ describe("OAuth provider end-to-end consolidation", () => {
 			ui: { notify: (message: string) => notices.push(message) },
 			model,
 			modelRegistry: expiredOAuthModelRegistry("openai-codex"),
+			isIdle: () => true,
+			compact: vi.fn(),
 			sessionManager: { getBranch: () => entries },
 		});
-		await runtime.consolidationPromise;
+		await Promise.resolve();
+		await runtime.memory.observer.task;
 
 		const skipped = notices.find((message) => message.includes("skipped"));
 		expect(skipped).toBe(

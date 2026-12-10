@@ -1,8 +1,11 @@
+import { agentLoop, type AgentTool } from "@earendil-works/pi-agent-core";
+import { createAssistantMessageEventStream, Type } from "@earendil-works/pi-ai";
 import { describe, expect, it, vi } from "vitest";
 import { streamSimple as compatStreamSimple } from "@earendil-works/pi-ai/compat";
 
-import { resolveWorkerStreamSimple, type WorkerStreamSimple } from "../src/agents/worker-stream.js";
-import { runObserver } from "../src/agents/observer/agent.js";
+import { resolveWorkerStreamSimple, withWorkerUsage, type WorkerStreamSimple } from "../src/agents/worker-stream.js";
+import { usageMessage, usageModel } from "./fixtures/usage.js";
+import { runObserverWithOutcome } from "../src/agents/observer/agent.js";
 
 const customStream = vi.fn() as unknown as WorkerStreamSimple;
 
@@ -88,6 +91,143 @@ describe("resolveWorkerStreamSimple", () => {
 	});
 });
 
+describe("withWorkerUsage", () => {
+	it("records before terminal/result delivery even when result is requested first", async () => {
+		const inner = createAssistantMessageEventStream();
+		const complete = vi.fn();
+		const beginRequest = vi.fn(() => complete);
+		const selected = vi.fn(() => inner) as unknown as WorkerStreamSimple;
+		const wrapped = withWorkerUsage(selected, { beginRequest });
+		const context = { messages: [], systemPrompt: "PRIVATE_PROMPT" };
+		const options = { maxTokens: 16000, signal: new AbortController().signal };
+		const out = wrapped(usageModel, context, options);
+		const result = out.result().then((message) => {
+			expect(complete).toHaveBeenCalledTimes(1);
+			return message;
+		});
+		const terminal = (async () => {
+			for await (const event of out) {
+				if (event.type === "done") expect(complete).toHaveBeenCalledTimes(1);
+			}
+		})();
+		const message = usageMessage();
+		inner.push({ type: "done", reason: "stop", message });
+		inner.end();
+		expect(await result).toBe(message);
+		await terminal;
+		expect(await out.result()).toBe(message);
+		expect(selected).toHaveBeenCalledExactlyOnceWith(usageModel, context, options);
+		expect(beginRequest).toHaveBeenCalledExactlyOnceWith(usageModel, options);
+		expect(complete).toHaveBeenCalledExactlyOnceWith(message);
+	});
+
+	it("preserves actual error, aborted, and length responses without duplicate recording", async () => {
+		for (const stopReason of ["error", "aborted", "length"] as const) {
+			const inner = createAssistantMessageEventStream();
+			const complete = vi.fn();
+			const wrapped = withWorkerUsage((() => inner) as WorkerStreamSimple, { beginRequest: () => complete });
+			const out = wrapped(usageModel, { messages: [], systemPrompt: "" });
+			const message = usageMessage({ stopReason });
+			const events: unknown[] = [];
+			const consuming = (async () => { for await (const event of out) events.push(event); })();
+			if (stopReason === "error" || stopReason === "aborted") inner.push({ type: "error", reason: stopReason, error: message });
+			else inner.push({ type: "done", reason: stopReason, message });
+			inner.end(message);
+			expect(await out.result()).toBe(message);
+			await consuming;
+			expect(events).toHaveLength(1);
+			expect(complete).toHaveBeenCalledExactlyOnceWith(message);
+		}
+	});
+
+	it("records an eventless result and preserves nonterminal event references and options", async () => {
+		const inner = createAssistantMessageEventStream();
+		const complete = vi.fn();
+		const selected = vi.fn(() => inner) as unknown as WorkerStreamSimple;
+		const wrapped = withWorkerUsage(selected, { beginRequest: () => complete });
+		const context = { messages: [], systemPrompt: "PRIVATE_PROMPT" };
+		const options = { maxTokens: 7, signal: new AbortController().signal };
+		const out = wrapped(usageModel, context, options);
+		const start = { type: "start", partial: usageMessage({ content: [] }) } as const;
+		inner.push(start);
+		const message = usageMessage();
+		inner.end(message);
+		const events: unknown[] = [];
+		for await (const event of out) events.push(event);
+		expect(events).toEqual([start]);
+		expect(await out.result()).toBe(message);
+		expect(complete).toHaveBeenCalledExactlyOnceWith(message);
+		expect(selected).toHaveBeenCalledExactlyOnceWith(usageModel, context, options);
+	});
+
+	it("returns the original function without usage and contains recorder failures", async () => {
+		const selected = vi.fn() as unknown as WorkerStreamSimple;
+		expect(withWorkerUsage(selected)).toBe(selected);
+		const inner = createAssistantMessageEventStream();
+		const wrapped = withWorkerUsage((() => inner) as WorkerStreamSimple, {
+			beginRequest: () => { throw new Error("recorder setup failed"); },
+		});
+		const out = wrapped(usageModel, { messages: [], systemPrompt: "" });
+		const message = usageMessage();
+		inner.push({ type: "done", reason: "stop", message });
+		inner.end(message);
+		expect(await out.result()).toBe(message);
+	});
+
+	it("propagates selected, iterator, and result failures without creating a request", async () => {
+		const selectedError = new Error("selected failure");
+		const selected = vi.fn(() => { throw selectedError; }) as unknown as WorkerStreamSimple;
+		const beginRequest = vi.fn();
+		expect(() => withWorkerUsage(selected, { beginRequest })(usageModel, { messages: [], systemPrompt: "" })).toThrow(selectedError);
+		expect(beginRequest).toHaveBeenCalledOnce();
+
+		const failure = new Error("stream failure");
+		const rejecting = {
+			result: () => Promise.reject(failure),
+			async *[Symbol.asyncIterator]() { throw failure; },
+		} as any;
+		const wrapped = withWorkerUsage((() => rejecting) as WorkerStreamSimple, { beginRequest: () => vi.fn() });
+		const out = wrapped(usageModel, { messages: [], systemPrompt: "" });
+		await expect(out.result()).rejects.toBe(failure);
+		await expect((async () => { for await (const _ of out) { /* unreachable */ } })()).rejects.toBe(failure);
+	}, 1_000);
+
+	it("records each turn before agentLoop executes its tool, even when recording throws", async () => {
+		for (const throwOnRecord of [false, true]) {
+			const first = usageMessage({ content: [{ type: "toolCall", id: "tool-1", name: "prove", arguments: {} }], stopReason: "toolUse" });
+			const second = usageMessage();
+			const selected = vi.fn((_model, _context, _options) => {
+				const inner = createAssistantMessageEventStream();
+				const message = selected.mock.calls.length === 1 ? first : second;
+				queueMicrotask(() => { inner.push({ type: "done", reason: message.stopReason, message }); inner.end(message); });
+				return inner;
+			}) as unknown as WorkerStreamSimple;
+			const complete = vi.fn(() => { if (throwOnRecord) throw new Error("record failure"); });
+			const stream = agentLoop(
+				[{ role: "user", content: [{ type: "text", text: "go" }], timestamp: 1 }],
+				{
+					systemPrompt: "",
+					messages: [],
+					tools: [{
+						name: "prove", label: "prove", parameters: Type.Object({}),
+						execute: async () => {
+							expect(complete).toHaveBeenCalledTimes(1);
+							return { content: [], details: {} };
+						},
+					}] satisfies AgentTool<any>[],
+				},
+				{ model: usageModel, convertToLlm: (messages) => messages },
+				undefined,
+				withWorkerUsage(selected, { beginRequest: () => complete }),
+			);
+			for await (const _ of stream) { /* drain */ }
+			await stream.result();
+			expect(selected).toHaveBeenCalledTimes(2);
+			expect(complete).toHaveBeenCalledTimes(2);
+		}
+	}, 1_000);
+});
+
 describe("runObserver composed stream dispatch", () => {
 	it("passes the composed handler into agentLoop instead of compat streamSimple", async () => {
 		const composed = vi.fn() as unknown as WorkerStreamSimple;
@@ -100,7 +240,7 @@ describe("runObserver composed stream dispatch", () => {
 			};
 		}) as any;
 
-		await runObserver({
+		await runObserverWithOutcome({
 			model: { api: "cliproxyapi-codex-responses", provider: "cliproxyapi", id: "haiku" } as any,
 			apiKey: "test",
 			priorReflections: [],

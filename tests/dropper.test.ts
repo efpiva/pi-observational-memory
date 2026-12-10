@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 
 import {
 	maxDropCountForPool,
-	normalizeDropObservationIds,
 	observationPoolFullness,
 	runDropper,
 	selectDropCandidates,
@@ -168,10 +167,10 @@ describe("V3 dropper agent", () => {
 		expect(userText).not.toContain("drop-resistance");
 	});
 
-	it("normalizes active drop ids, filters invalid ids, dedupes, and accepts critical observations", () => {
-		expect(normalizeDropObservationIds(["bbbbbbbbbbbb", "missing", "bbbbbbbbbbbb", "cccccccccccc", "aaaaaaaaaaaa"], [obsA, obsB, critical])).toEqual(["bbbbbbbbbbbb", "cccccccccccc", "aaaaaaaaaaaa"]);
-		expect(normalizeDropObservationIds(["missing", "cccccccccccc"], [obsA, obsB, critical])).toEqual(["cccccccccccc"]);
-		expect(normalizeDropObservationIds(["missing"], [obsA, obsB, critical])).toBeUndefined();
+	it("the live candidate selector filters invalid ids, dedupes, and keeps critical ids eligible", () => {
+		expect(selectDropCandidates(["bbbbbbbbbbbb", "missing", "bbbbbbbbbbbb", "cccccccccccc", "aaaaaaaaaaaa"], [obsA, obsB, critical], 5)).toEqual(["bbbbbbbbbbbb", "aaaaaaaaaaaa", "cccccccccccc"]);
+		expect(selectDropCandidates(["missing", "cccccccccccc"], [obsA, obsB, critical], 5)).toEqual(["cccccccccccc"]);
+		expect(selectDropCandidates(["missing"], [obsA, obsB, critical], 5)).toEqual([]);
 	});
 
 	it("selects final candidates by coverage, lower relevance, age, then stable ordering", () => {
@@ -260,6 +259,55 @@ describe("V3 dropper agent", () => {
 	it("returns undefined when no tool call drops observations", async () => {
 		const loop = fakeAgentLoop(() => {});
 		await expect(runDropper({ ...baseArgs, agentLoop: loop })).resolves.toBeUndefined();
+	});
+
+	it.each(["error", "aborted", "length"])("rejects partial candidates after terminal %s", async (stopReason) => {
+		const loop = ((_: any, context: any) => ({
+			async *[Symbol.asyncIterator]() {
+				await context.tools[0].execute("tool-1", { ids: ["aaaaaaaaaaaa"] });
+				yield { type: "message_end", message: { role: "assistant", stopReason, errorMessage: `${stopReason} evidence` } };
+			},
+			result: async () => ({}),
+		})) as any;
+		await expect(runDropper({ ...baseArgs, agentLoop: loop })).rejects.toThrow(/dropper.*(error|aborted|length)/i);
+	});
+
+	it("rejects eligible partial candidates after a later tool execution failure", async () => {
+		const loop = ((_: any, context: any) => ({
+			async *[Symbol.asyncIterator]() {
+				await context.tools[0].execute("tool-1", { ids: ["aaaaaaaaaaaa"] });
+				yield { type: "tool_execution_end", toolCallId: "tool-2", toolName: "drop_observations", isError: true };
+				yield { type: "message_end", message: { role: "assistant", stopReason: "stop" } };
+			},
+			result: async () => ({}),
+		})) as any;
+
+		await expect(runDropper({ ...baseArgs, agentLoop: loop })).rejects.toThrow("dropper tool execution failed; no candidates were published");
+	});
+
+	it("rejects partial candidates when the supplied signal aborts", async () => {
+		const controller = new AbortController();
+		const loop = ((_: any, context: any) => ({
+			async *[Symbol.asyncIterator]() {
+				await context.tools[0].execute("tool-1", { ids: ["aaaaaaaaaaaa"] });
+				controller.abort();
+				yield { type: "message_end", message: { role: "assistant", stopReason: "stop" } };
+			},
+			result: async () => ({}),
+		})) as any;
+		await expect(runDropper({ ...baseArgs, signal: controller.signal, agentLoop: loop })).rejects.toThrow(/dropper.*aborted/i);
+	});
+
+	it("rejects partial candidates after configured tool-use turn exhaustion", async () => {
+		const loop = ((_: any, context: any, config: any) => ({
+			async *[Symbol.asyncIterator]() {
+				await context.tools[0].execute("tool-1", { ids: ["aaaaaaaaaaaa"] });
+				config.shouldStopAfterTurn();
+				yield { type: "message_end", message: { role: "assistant", stopReason: "toolUse" } };
+			},
+			result: async () => ({}),
+		})) as any;
+		await expect(runDropper({ ...baseArgs, maxTurns: 1, agentLoop: loop })).rejects.toThrow(/dropper.*toolUse/i);
 	});
 
 	it("skips the model at or below the target", async () => {

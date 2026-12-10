@@ -7,161 +7,89 @@ import {
 	observation,
 	observationsDroppedEntry,
 	observationsRecordedEntry,
-	oldV2CompactionDetails,
-	oldV2ObservationEntry,
 	reflection,
 	reflectionsRecordedEntry,
 	textCustomMessage,
 	type TestEntry,
 } from "./fixtures/session.js";
 
-const COPY_SUCCESS = "Copied /om:view output to clipboard.";
-const COPY_FAILURE = "Warning: failed to copy /om:view output to clipboard.";
-
 function setup(entries: TestEntry[], clipboardResult = true) {
 	let handler: ((args: unknown, ctx: any) => Promise<void>) | undefined;
-	const pi = {
-		registerCommand: vi.fn((name: string, command: { handler: typeof handler }) => {
-			expect(name).toBe("om:view");
-			handler = command.handler;
-		}),
-	};
-	const runtime = { ensureConfig: vi.fn() };
+	const pi = { registerCommand: vi.fn((_name: string, command: { handler: typeof handler }) => { handler = command.handler; }) };
 	const copyToClipboard = vi.fn(async () => clipboardResult);
-	registerViewCommand(pi as any, runtime as any, { copyToClipboard });
-	if (!handler) throw new Error("view handler not registered");
+	registerViewCommand(pi as any, { ensureConfig: vi.fn() } as any, { copyToClipboard });
 	const notify = vi.fn();
 	const ctx = { cwd: "/tmp/project", ui: { notify }, sessionManager: { getBranch: () => entries } };
-	const run = async (args: unknown = []) => {
+	return async (args: unknown = []) => {
 		await handler!(args, ctx);
-		return {
-			output: notify.mock.calls.at(-1)?.[0] as string,
-			clipboardText: copyToClipboard.mock.calls.at(-1)?.[0] as string | undefined,
-			copyToClipboard,
-		};
+		return { output: notify.mock.calls.at(-1)?.[0] as string, copied: copyToClipboard.mock.calls.at(-1)?.[0] as string | undefined, copyToClipboard };
 	};
-	return { run, notify, copyToClipboard };
 }
 
-function expectNoDiagnostics(output: string) {
-	expect(output).not.toContain("Memory view:");
-	expect(output).not.toContain("Memory diff:");
-	expect(output).not.toContain("recorded / ");
-	expect(output).not.toContain("dropped");
-	expect(output).not.toContain(" visible +");
-	expect(output).not.toContain("tokens");
-	expect(output).not.toContain("Observation pool");
-	expect(output).not.toContain("Reflection pool");
-	expect(output).not.toContain("Full fold pool");
-	expect(output).not.toContain("only in full");
-}
-
-describe("V3 /om:view", () => {
-	it("renders no-memory visible output as content-only sections and copies it", async () => {
-		const { output, clipboardText, copyToClipboard } = await setup([]).run();
-		const expected = [
-			"── Reflections ──",
-			"No visible reflections.",
-			"",
-			"── Observations ──",
-			"No visible observations.",
-		].join("\n");
-
-		expect(copyToClipboard).toHaveBeenCalledTimes(1);
-		expect(clipboardText).toBe(expected);
-		expect(output).toBe(`${expected}\n\n${COPY_SUCCESS}`);
-		expect(output).not.toContain("committed");
-		expect(output).not.toContain("pending");
-		expectNoDiagnostics(output);
+describe("/om:view", () => {
+	it("labels an absent published snapshot honestly and copies exactly that view", async () => {
+		const { output, copied } = await setup([])();
+		expect(copied).toContain("── Last published OM memory · no snapshot ──");
+		expect(copied).toContain("No OM snapshot has been published.");
+		expect(output).toBe(`${copied}\n\nCopied /om:view output to clipboard.`);
 	});
 
-	it("default view renders latest visible om.folded memory content only and copies clean output", async () => {
+	it("labels the last published OM snapshot with its actual date", async () => {
 		const obs = observation("aaaaaaaaaaaa");
-		const ref = reflection("eeeeeeeeeeee", ["aaaaaaaaaaaa"]);
+		const entry = { ...compactionEntry("om", { firstKeptEntryId: "raw", details: memoryDetails({ observations: [obs], reflections: [] }) }), timestamp: "2026-09-17T10:00:00.000Z" };
+		const { copied } = await setup([textCustomMessage("raw", "source"), entry])();
+		expect(copied).toContain("Last published OM memory · 2026-09-17T10:00:00.000Z");
+		expect(copied).toContain("Latest actual compaction: OM at 2026-09-17T10:00:00.000Z.");
+		expect(copied).toContain("Active records after the snapshot are not shown here.");
+		expect(copied).toContain(obs.id);
+	});
+
+	it("does not borrow an older date for an undated newest OM snapshot", async () => {
+		const obs = observation("aaaaaaaaaaaa");
+		const older = { ...compactionEntry("older", { firstKeptEntryId: "raw-1", details: memoryDetails({ observations: [obs], reflections: [] }) }), timestamp: "2026-09-17T09:00:00.000Z" };
+		const newest = { ...compactionEntry("newest", { firstKeptEntryId: "raw-2", details: memoryDetails({ observations: [obs], reflections: [] }) }), timestamp: undefined };
+		const native = { ...compactionEntry("native", { firstKeptEntryId: "raw-3" }), timestamp: "2026-09-17T11:00:00.000Z" };
+		const { copied } = await setup([textCustomMessage("raw-1", "one"), older, textCustomMessage("raw-2", "two"), newest, textCustomMessage("raw-3", "three"), native])();
+		expect(copied).toContain("Last published OM memory · date unavailable");
+		expect(copied).not.toContain("Last published OM memory · 2026-09-17T09:00:00.000Z");
+		expect(copied).not.toContain("No OM snapshot has been published");
+	});
+
+	it("states when a newer native compaction follows the OM snapshot", async () => {
+		const obs = observation("aaaaaaaaaaaa");
+		const om = { ...compactionEntry("om", { firstKeptEntryId: "raw-1", details: memoryDetails({ observations: [obs], reflections: [] }) }), timestamp: "2026-09-17T10:00:00.000Z" };
+		const native = { ...compactionEntry("native", { firstKeptEntryId: "raw-2" }), timestamp: "2026-09-17T11:00:00.000Z", fromHook: false };
+		const { copied } = await setup([textCustomMessage("raw-1", "one"), om, textCustomMessage("raw-2", "two"), native])();
+		expect(copied).toContain("Last published OM memory · 2026-09-17T10:00:00.000Z");
+		expect(copied).toContain("Latest actual compaction: native at 2026-09-17T11:00:00.000Z.");
+	});
+
+	it("full means current active memory after drops, not all history", async () => {
+		const dropped = observation("aaaaaaaaaaaa", { content: "dropped content" });
+		const active = observation("bbbbbbbbbbbb", { content: "active content" });
+		const ref = reflection("eeeeeeeeeeee", [active.id]);
 		const entries = [
-			textCustomMessage("raw-1", "aaaa"),
-			observationsRecordedEntry("om-obs", { observations: [observation("bbbbbbbbbbbb")], coversUpToId: "raw-1" }),
-			compactionEntry("cmp", { firstKeptEntryId: "raw-1", details: memoryDetails({ observations: [obs], reflections: [ref] }) }),
+			textCustomMessage("raw", "source"),
+			observationsRecordedEntry("obs", { observations: [dropped, active], coversUpToId: "raw" }),
+			reflectionsRecordedEntry("ref", { reflections: [ref], coversUpToId: "raw", observationEntryId: "obs" }),
+			observationsDroppedEntry("drop", { observationIds: [dropped.id], coversUpToId: "ref" }),
 		];
-
-		const { output, clipboardText, copyToClipboard } = await setup(entries).run();
-
-		expect(copyToClipboard).toHaveBeenCalledTimes(1);
-		expect(clipboardText).toContain("── Reflections ──");
-		expect(clipboardText).toContain("[eeeeeeeeeeee] Reflection eeeeeeeeeeee");
-		expect(clipboardText).toContain("── Observations ──");
-		expect(clipboardText).toContain("[aaaaaaaaaaaa]");
-		expect(clipboardText).not.toContain("bbbbbbbbbbbb");
-		expect(clipboardText).not.toContain(COPY_SUCCESS);
-		expect(output).toBe(`${clipboardText}\n\n${COPY_SUCCESS}`);
-		expectNoDiagnostics(output);
+		const { copied } = await setup(entries)(["full"]);
+		expect(copied).toContain("── Current active memory (after drops) ──");
+		expect(copied).toContain("2 total recorded observations; 1 dropped");
+		expect(copied).toContain("not all historical records");
+		expect(copied).toContain(active.id);
+		expect(copied).not.toContain(dropped.content);
 	});
 
-	it("full view folds recorded V3 memory, excludes dropped observations, and copies clean output", async () => {
-		const obsA = observation("aaaaaaaaaaaa", { content: "Dropped observation content" });
-		const obsB = observation("bbbbbbbbbbbb", { content: "Kept observation content" });
-		const ref = reflection("eeeeeeeeeeee", ["bbbbbbbbbbbb"]);
-		const entries = [
-			textCustomMessage("raw-1", "aaaa"),
-			oldV2ObservationEntry("v2-obs"),
-			compactionEntry("cmp-v2", { firstKeptEntryId: "raw-1", details: oldV2CompactionDetails() }),
-			observationsRecordedEntry("om-obs", { observations: [obsA, obsB], coversUpToId: "raw-1" }),
-			reflectionsRecordedEntry("om-ref", { reflections: [ref], coversUpToId: "om-obs" }),
-			observationsDroppedEntry("om-drop", { observationIds: ["aaaaaaaaaaaa"], coversUpToId: "om-ref" }),
-		];
-
-		const { output, clipboardText, copyToClipboard } = await setup(entries).run(["full"]);
-
-		expect(copyToClipboard).toHaveBeenCalledTimes(1);
-		expect(clipboardText).toContain("── Reflections ──");
-		expect(clipboardText).toContain("[eeeeeeeeeeee] Reflection eeeeeeeeeeee");
-		expect(clipboardText).toContain("── Observations ──");
-		expect(clipboardText).toContain("[bbbbbbbbbbbb]");
-		expect(clipboardText).toContain("Kept observation content");
-		expect(clipboardText).not.toContain("[aaaaaaaaaaaa]");
-		expect(clipboardText).not.toContain("Dropped observation content");
-		expect(clipboardText).not.toContain("v2-obs");
-		expect(clipboardText).not.toContain("observational-memory");
-		expect(output).toBe(`${clipboardText}\n\n${COPY_SUCCESS}`);
-		expectNoDiagnostics(output);
+	it("preserves output when mocked clipboard copying fails", async () => {
+		const { output, copied } = await setup([], false)();
+		expect(output).toBe(`${copied}\n\nWarning: failed to copy /om:view output to clipboard.`);
 	});
 
-	it("full view renders recorded empty states and copies them", async () => {
-		const { output, clipboardText } = await setup([]).run(["full"]);
-		const expected = [
-			"── Reflections ──",
-			"No recorded reflections.",
-			"",
-			"── Observations ──",
-			"No recorded observations.",
-		].join("\n");
-
-		expect(clipboardText).toBe(expected);
-		expect(output).toBe(`${expected}\n\n${COPY_SUCCESS}`);
-		expectNoDiagnostics(output);
-	});
-
-	it("keeps rendering the memory view when clipboard copy fails", async () => {
-		const { output, clipboardText, copyToClipboard } = await setup([], false).run();
-		const expected = [
-			"── Reflections ──",
-			"No visible reflections.",
-			"",
-			"── Observations ──",
-			"No visible observations.",
-		].join("\n");
-
-		expect(copyToClipboard).toHaveBeenCalledTimes(1);
-		expect(clipboardText).toBe(expected);
-		expect(clipboardText).not.toContain("failed to copy");
-		expect(output).toBe(`${expected}\n\n${COPY_FAILURE}`);
-	});
-
-	it("rejects unsupported view arguments without copying", async () => {
-		const { output, clipboardText, copyToClipboard } = await setup([]).run(["diff"]);
-
-		expect(copyToClipboard).not.toHaveBeenCalled();
-		expect(clipboardText).toBeUndefined();
+	it("rejects unsupported arguments without clipboard side effects", async () => {
+		const { output, copyToClipboard } = await setup([])(["diff"]);
 		expect(output).toBe("Usage: /om:view [full]");
+		expect(copyToClipboard).not.toHaveBeenCalled();
 	});
 });
